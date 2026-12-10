@@ -1,35 +1,24 @@
-// Copyright 2026 Tasmai Keni
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 #include "common.cuh"
 
 namespace inkling_hip {
 
-// ============================================================================
-// 1. Fast gfx942 NVFP4 Dequantizer
-//    weight_u8: [E, R, C // 2] uint8 (even col in low nibble, odd in high nibble)
-//    scale_fp8: [E, R, C // 16] uint8 (OCP float8_e4m3fn bit pattern)
-//    amax:      [E] float32
-//    denom:     [1] or [E] float32
-// ============================================================================
+// Section 1: Vectorized NVFP4 Expert Dequantizer
+//
+// Input checkpoint tensors per layer:
+//   weight_u8 : [E, R, C / 2] packed E2M1 codes (low nibble even column, high nibble odd column)
+//   scale_fp8 : [E, R, C / 16] local block scale in OCP E4M3FN encoding
+//   amax      : [E] per expert scale numerator in FP32
+//   denom     : [1] or [E] scale denominator (default 6.0 * 448.0 = 2688.0)
+//
+// Each uint64_t holds exactly 16 packed E2M1 nibbles sharing a single FP8 block scale,
+// expanding directly into two 128 bit uint4 stores (16 BF16 values) with zero intermediate buffers.
 
 __global__ void nvfp4_dequant_blk16_kernel(
-    const uint64_t* __restrict__ weight_u64,  // [E, R * (PC / 8)] (16 E2M1 codes per uint64 = 1 scale block)
+    const uint64_t* __restrict__ weight_u64,  // [E, R * (PC / 8)] (16 E2M1 codes = 1 block)
     const uint8_t* __restrict__ scale_fp8,    // [E, R * (C / 16)]
     const float* __restrict__ amax,           // [E]
     const float* __restrict__ denom,          // [1] or [E]
-    uint4* __restrict__ out_bf16_vec8,        // [E, R * (C / 8)] (2x uint4 = 16 bf16 per block)
+    uint4* __restrict__ out_bf16_vec8,        // [E, R * (C / 8)] (two uint4 stores = 16 BF16)
     int64_t blocks_per_exp,
     int denom_len
 ) {
@@ -65,6 +54,7 @@ __global__ void nvfp4_dequant_blk16_kernel(
     out_bf16_vec8[gblk * 2 + 1] = out1;
 }
 
+// Scalar byte path handling unaligned pointers or packed column counts not divisible by 8.
 __global__ void nvfp4_dequant_scalar_kernel(
     const uint8_t* __restrict__ weight_u8,
     const uint8_t* __restrict__ scale_fp8,
@@ -136,11 +126,12 @@ void launch_nvfp4_dequant(
     }
 }
 
-// ============================================================================
-// 2. Zero-Scratch Fused NVFP4 STE Fake-Quantize (Forward)
-//    Pass 1: Vectorized uint4 (8x bf16) per-expert amax reduction
-//    Pass 2: 2-lane x 8-elem uint4 wavefront64 shuffle -> register E2M1 -> BF16
-// ============================================================================
+// Section 2: Scratch Free Fused NVFP4 Straight Through Fake Quantizer
+//
+// Pass 1 reduces per expert global absolute max across 128 bit uint4 loads (8 BF16 elements per load).
+// Pass 2 assigns 2 adjacent threads per 16 element NVFP4 block (8 elements each).
+// A single wavefront XOR shuffle across distance 1 swaps block maxima cleanly, quantizes scales
+// to OCP E4M3FN, snaps values to E2M1 in registers, and writes 128 bit vectors straight to HBM.
 
 constexpr float NVFP4_OUTER_DENOM = 6.0f * 448.0f;
 
@@ -210,9 +201,8 @@ __global__ void nvfp4_ste_fake_quant_bf16_vec8_kernel(
     const uint4* __restrict__ w_vec8,
     const float* __restrict__ expert_amax,
     uint4* __restrict__ out_vec8,
-    int64_t vec8_per_expert  // (R * C) / 8, even because C % 16 == 0!
+    int64_t vec8_per_expert  // (R * C) / 8, always even since C is a multiple of 16
 ) {
-    // 2 adjacent threads (8x2 = 16 elements) form one NVFP4 block -> 1 single __shfl_xor(bmax, 1)!
     int e = blockIdx.y;
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= vec8_per_expert) return;
@@ -232,8 +222,10 @@ __global__ void nvfp4_ste_fake_quant_bf16_vec8_kernel(
         vals[2 * k + 1] = bf16_to_f32(static_cast<uint16_t>(words[k] >> 16));
         bmax = fmaxf(bmax, fmaxf(fabsf(vals[2 * k]), fabsf(vals[2 * k + 1])));
     }
+    // Pair adjacent threads (each holding 8 elements) into a 16 element quantization group.
     bmax = fmaxf(bmax, __shfl_xor(bmax, 1, 64));
 
+    // Quantize the local block scale using OCP E4M3FN before computing normalized codes.
     float raw_bscale = fminf(bmax / (6.0f * expert_scale), 448.0f);
     uint8_t s_fp8 = f32_to_ocp_fp8_e4m3_rn(raw_bscale);
     float bscale_f = fmaxf(ocp_fp8_e4m3_to_f32(s_fp8), 1e-12f);
@@ -249,6 +241,7 @@ __global__ void nvfp4_ste_fake_quant_bf16_vec8_kernel(
     out_vec8[gidx] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
 }
 
+// Elementwise fallback for FP32 or unaligned BF16 expert tensors, grouping 16 adjacent lanes via 4 XOR shuffles.
 template <typename T>
 __global__ void nvfp4_ste_fake_quant_kernel(
     const T* __restrict__ w_in,
@@ -320,15 +313,16 @@ void launch_nvfp4_ste_fake_quant(
     }
 }
 
-// ============================================================================
-// 3. Single-Pass Fused MXFP8 (E4M3FN + UE8M0 block-32) STE Fake-Quantize
-//    Vectorized 128-bit uint4 (8x bf16) -> 4-lane shuffle (4 * 8 = 32 block)!
-// ============================================================================
+// Section 3: Single Pass Fused MXFP8 (E4M3FN + UE8M0) Straight Through Fake Quantizer
+//
+// Each 32 element block only relies on its own local power of two UE8M0 exponent, so the entire
+// quantization and dequantization pass completes in a single kernel launch. Four adjacent lanes
+// reading 8 BF16 weights each exchange maxima using just two XOR shuffles (distances 1 and 2).
 
 __global__ void mxfp8_ste_fake_quant_bf16_vec8_kernel(
     const uint4* __restrict__ w_vec8,
     uint4* __restrict__ out_vec8,
-    int64_t total_vec8  // total_elems / 8 (multiple of 4 because last dim % 32 == 0)
+    int64_t total_vec8  // total_elems / 8 (always divisible by 4 when last dim is divisible by 32)
 ) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_vec8) return;
@@ -345,10 +339,11 @@ __global__ void mxfp8_ste_fake_quant_bf16_vec8_kernel(
         bmax = fmaxf(bmax, fmaxf(fabsf(vals[2 * k]), fabsf(vals[2 * k + 1])));
     }
 
-    // 4 adjacent threads * 8 elements = 32-element MXFP8 block -> 2 shuffles!
+    // Reduce across 4 adjacent threads (4 * 8 = 32 elements) with two wavefront shuffles.
     bmax = fmaxf(bmax, __shfl_xor(bmax, 1, 64));
     bmax = fmaxf(bmax, __shfl_xor(bmax, 2, 64));
 
+    // Shared power of two scale ceil(log2(bmax / 448.0)) clamped to valid UE8M0 exponent range [-127, 127].
     float exp_f = ceilf(log2f(bmax / 448.0f));
     exp_f = fminf(fmaxf(exp_f, -127.0f), 127.0f);
     float scale_f = exp2f(exp_f);
@@ -377,6 +372,7 @@ __global__ void mxfp8_ste_fake_quant_kernel(
     float w = q_load(&w_in[idx]);
     float bmax = fabsf(w);
 
+    // Group 32 adjacent scalar threads into one shared exponent block using 5 XOR shuffles.
     bmax = fmaxf(bmax, __shfl_xor(bmax, 1, 64));
     bmax = fmaxf(bmax, __shfl_xor(bmax, 2, 64));
     bmax = fmaxf(bmax, __shfl_xor(bmax, 4, 64));

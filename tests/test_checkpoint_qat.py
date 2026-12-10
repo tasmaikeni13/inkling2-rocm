@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Unit tests for NVFP4/MXFP8 quantization, dequantization, and STE QAT."""
+"""Unit tests for NVFP4 and MXFP8 quantization, dequantization, and STE QAT."""
 
 from __future__ import annotations
 
@@ -32,6 +18,7 @@ from inkling2_rocm.model import Inkling2LoopForCausalLM
 
 
 def test_nvfp4_roundtrip_and_ste_grad() -> None:
+    """Confirm NVFP4 packing roundtrip fidelity and identity gradient pass through."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(7)
     w = torch.randn(4, 32, 64, device=device, dtype=torch.bfloat16) * 0.05
@@ -47,7 +34,7 @@ def test_nvfp4_roundtrip_and_ste_grad() -> None:
     rel_err = (dq.float() - w.float()).norm() / w.float().norm()
     assert rel_err < 0.25, f"NVFP4 reconstruction rel_err too high: {rel_err}"
 
-    # Verify STE gradient passes straight through identically
+    # Verify straight through estimator gradient flows cleanly back to input tensor.
     fq = nvfp4_fake_quant_ste(w_req)
     assert torch.allclose(fq, dq)
     grad_out = torch.randn_like(fq)
@@ -56,6 +43,7 @@ def test_nvfp4_roundtrip_and_ste_grad() -> None:
 
 
 def test_mxfp8_ste_roundtrip_and_grad() -> None:
+    """Confirm MXFP8 STE fake quantization reconstructs weights within tolerance and preserves gradients."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(11)
     w = torch.randn(4, 32, 64, device=device, dtype=torch.bfloat16) * 0.1
@@ -71,9 +59,10 @@ def test_mxfp8_ste_roundtrip_and_grad() -> None:
 
 
 def test_dequantize_mxfp8_explicit_exponent() -> None:
+    """Check UE8M0 power of two exponent decoding against exact expected scales."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     w_fp8 = torch.ones(2, 4, 64, device=device).to(torch.float8_e4m3fn)
-    # scale=128 => 2^(128-127)=2.0; scale=126 => 2^(-1)=0.5
+    # Biased exponents: 128 yields 2^(128 - 127) = 2.0; 126 yields 0.5; 129 yields 4.0.
     scales = torch.tensor([[[128, 126]] * 4, [[127, 129]] * 4], dtype=torch.uint8, device=device)
     dq = dequantize_mxfp8_experts(w_fp8, scales, out_dtype=torch.float32)
     assert torch.allclose(dq[0, 0, :32], torch.full((32,), 2.0, device=device))
@@ -82,6 +71,7 @@ def test_dequantize_mxfp8_explicit_exponent() -> None:
 
 
 def test_enable_qat_training_step() -> None:
+    """Confirm mixed NVFP4 plus MXFP8 QAT wrappers propagate backward gradients end to end."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     cfg = get_preset_config("proxy_tiny", use_hip_kernels=False)
     model = Inkling2LoopForCausalLM(cfg).to(device=device)

@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Generate publication-quality plots in assets/ from recorded MI300X experiment JSONs."""
+"""Render benchmark and training summary plots into `assets/` from recorded JSON logs."""
 
 from __future__ import annotations
 
@@ -43,17 +29,20 @@ plt.rcParams.update(
 
 
 def plot_kernel_speedups(bench_json: Path, out_path: Path) -> None:
+    """Plot custom kernel speedup ratios against PyTorch Eager/Compile and MI300X HBM3 utilization."""
     rows = json.loads(bench_json.read_text())
     labels = [f"{r['name']}\n({r['shape']})" for r in rows]
     y = np.arange(len(rows))
     sp_eager = [r["speedup_vs_eager"] for r in rows]
-    sp_comp = [r["speedup_vs_compile"] if not (r["speedup_vs_compile"] is None or math.isnan(r["speedup_vs_compile"])) else 0.0 for r in rows]
+    sp_comp = [
+        r["speedup_vs_compile"] if not (r["speedup_vs_compile"] is None or math.isnan(r["speedup_vs_compile"])) else 0.0
+        for r in rows
+    ]
     bw_pct = [r["pct_mi300x_peak"] for r in rows]
     tflops_map = {i: r.get("tflops") for i, r in enumerate(rows) if "tflops" in r}
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6.2), gridspec_kw={"width_ratios": [1.35, 1.0]}, sharey=True)
 
-    # Panel 1: Speedups vs Eager (log) and torch.compile (annotated cleanly)
     bars_comp = ax1.barh(y - 0.18, sp_comp, height=0.34, color="#2563eb", label="Speedup vs torch.compile")
     bars_eager = ax1.barh(y + 0.18, sp_eager, height=0.34, color="#f97316", alpha=0.88, label="Speedup vs Eager PyTorch")
     ax1.axvline(1.0, color="#374151", linestyle="--", linewidth=1.2, label="1.0x parity")
@@ -63,7 +52,7 @@ def plot_kernel_speedups(bench_json: Path, out_path: Path) -> None:
     ax1.set_yticklabels(labels, fontsize=8.8)
     ax1.invert_yaxis()
     ax1.set_xlabel("Speedup Ratio (log scale, higher is better)")
-    ax1.set_title("Custom gfx942 HIP Kernels vs Eager & torch.compile")
+    ax1.set_title("Custom gfx942 HIP Kernels vs Eager and torch.compile")
     ax1.legend(loc="lower right", frameon=True, fontsize=8.5)
 
     for i, (bc, be) in enumerate(zip(bars_comp, bars_eager)):
@@ -75,11 +64,10 @@ def plot_kernel_speedups(bench_json: Path, out_path: Path) -> None:
             ax1.text(1.12, bc.get_y() + bc.get_height() / 2, "Inductor CRASH", va="center", fontsize=7.8, color="#dc2626", fontweight="bold")
         ax1.text(ve * 1.07, be.get_y() + be.get_height() / 2, f"{ve:.1f}x", va="center", fontsize=8, color="#c2410c", fontweight="bold")
 
-    # Panel 2: HBM3 Bandwidth & Tensor Core TFLOP/s
     bars_bw = ax2.barh(y, bw_pct, height=0.55, color="#0d9488", alpha=0.9)
     ax2.set_xlim(0, 62)
     ax2.set_xlabel("Effective HBM3 Bandwidth (% of MI300X 5.3 TB/s peak)")
-    ax2.set_title("MI300X Hardware Utilization & Roofline Context")
+    ax2.set_title("MI300X Hardware Utilization and Roofline Context")
     for i, b in enumerate(bars_bw):
         bw_val = rows[i]["bw_gbs"]
         txt = f"{bw_val:.0f} GB/s ({bw_pct[i]:.1f}%)"
@@ -93,7 +81,7 @@ def plot_kernel_speedups(bench_json: Path, out_path: Path) -> None:
 
 
 def plot_e2e_step(out_path: Path) -> None:
-    # Exact MI300X profiler step results (proxy_medium B=4 S=1024 AdamW, QAT Mixed, and 26.4B inkling2_mini B=2 S=512 SGD)
+    """Plot full step latency and peak VRAM across BF16, mixed QAT, and 26.4B MI300X runs."""
     categories = [
         "proxy_medium (4.5B)\nB=4, S=1024, AdamW",
         "proxy_medium QAT\nNVFP4+MXFP8, AdamW",
@@ -112,16 +100,15 @@ def plot_e2e_step(out_path: Path) -> None:
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.2))
 
-    # Latency
-    b1 = ax1.bar(x - w, eager_ms, width=w, color="#94a3b8", label="Eager PyTorch")
-    b2 = ax1.bar(x, [v if not np.isnan(v) else 0 for v in compile_ms], width=w, color="#2563eb", label="torch.compile")
-    b3 = ax1.bar(x + w, hip_ms, width=w, color="#0d9488", label="Custom HIP (inkling2-rocm)")
+    ax1.bar(x - w, eager_ms, width=w, color="#94a3b8", label="Eager PyTorch")
+    ax1.bar(x, [v if not np.isnan(v) else 0 for v in compile_ms], width=w, color="#2563eb", label="torch.compile")
+    ax1.bar(x + w, hip_ms, width=w, color="#0d9488", label="Custom HIP (inkling2-rocm)")
 
     ax1.set_xticks(x)
     ax1.set_xticklabels(categories, fontsize=9)
-    ax1.set_ylabel("Step Time (ms / fwd+bwd+opt, lower is better)")
+    ax1.set_ylabel("Step Time (ms for fwd+bwd+opt, lower is better)")
     ax1.set_ylim(0, 3200)
-    ax1.set_title("End-to-End Training Step Latency on MI300X")
+    ax1.set_title("Full Model Training Step Latency on MI300X")
     ax1.legend(loc="upper right", fontsize=8.5)
 
     for i in range(len(categories)):
@@ -133,7 +120,6 @@ def plot_e2e_step(out_path: Path) -> None:
         sp = eager_ms[i] / hip_ms[i]
         ax1.text(x[i] + w, hip_ms[i] + 55, f"{hip_ms[i]:.0f}ms\n({sp:.2f}x)", ha="center", fontsize=8.2, color="#0f766e", fontweight="bold")
 
-    # Peak VRAM
     ax2.bar(x - w, eager_vram, width=w, color="#94a3b8", label="Eager PyTorch")
     ax2.bar(x, [v if not np.isnan(v) else 0 for v in compile_vram], width=w, color="#2563eb", label="torch.compile")
     ax2.bar(x + w, hip_vram, width=w, color="#0d9488", label="Custom HIP (inkling2-rocm)")
@@ -143,7 +129,7 @@ def plot_e2e_step(out_path: Path) -> None:
     ax2.set_xticklabels(categories, fontsize=9)
     ax2.set_ylabel("Peak Allocated VRAM (GB, lower is better)")
     ax2.set_ylim(0, 210)
-    ax2.set_title("Peak Memory Footprint Across Real Configurations")
+    ax2.set_title("Peak Memory Footprint Across Model Configurations")
     ax2.legend(loc="upper right", fontsize=8.5)
 
     for i in range(len(categories)):
@@ -161,6 +147,7 @@ def plot_e2e_step(out_path: Path) -> None:
 
 
 def plot_fineweb_pretraining(train_json: Path, out_path: Path) -> None:
+    """Plot streaming FineWeb Edu loss, gradient norm, and MoE routing balance metrics."""
     d = json.loads(train_json.read_text())
     hist = d["history"]
     steps = [r["step"] for r in hist]
@@ -174,9 +161,9 @@ def plot_fineweb_pretraining(train_json: Path, out_path: Path) -> None:
 
     ax1.plot(steps, loss, color="#93c5fd", linewidth=1.2, alpha=0.8, label="Raw step loss")
     ax1.plot(steps, ema, color="#1d4ed8", linewidth=2.3, label="EMA loss (0.9)")
-    ax1.set_xlabel("Training Step (FineWeb-Edu sample-10BT, B=8, S=512)")
-    ax1.set_ylabel("Cross-Entropy Loss", color="#1d4ed8")
-    ax1.set_title(f"proxy_small ({d['params']/1e9:.2f}B, {d['effective_layers']} eff. layers) FineWeb-Edu Pretraining")
+    ax1.set_xlabel("Training Step (HuggingFaceFW/fineweb-edu sample-10BT, B=8, S=512)")
+    ax1.set_ylabel("Cross Entropy Loss", color="#1d4ed8")
+    ax1.set_title(f"proxy_small ({d['params']/1e9:.2f}B, {d['effective_layers']} eff. layers) FineWeb Edu Pretraining")
 
     ax1_r = ax1.twinx()
     ax1_r.spines["top"].set_visible(False)
@@ -192,7 +179,7 @@ def plot_fineweb_pretraining(train_json: Path, out_path: Path) -> None:
     ax2.set_xlabel("Training Step")
     ax2.set_ylabel("Active Experts (%)", color="#0f766e")
     ax2.set_ylim(55, 105)
-    ax2.set_title("Aux-Loss-Free Router Balancing (e_score_correction_bias)")
+    ax2.set_title("Auxiliary Loss Free Router Balancing (e_score_correction_bias)")
 
     ax2_r = ax2.twinx()
     ax2_r.spines["top"].set_visible(False)
@@ -210,6 +197,7 @@ def plot_fineweb_pretraining(train_json: Path, out_path: Path) -> None:
 
 
 def plot_loop_ablation_and_lora(ablation_json: Path, finetune_json: Path, out_path: Path) -> None:
+    """Plot looped depth VRAM scaling alongside 26.4B LoRA SFT loss convergence."""
     ab = json.loads(ablation_json.read_text())["scaling"]
     ft = json.loads(finetune_json.read_text())
 
@@ -221,7 +209,6 @@ def plot_loop_ablation_and_lora(ablation_json: Path, finetune_json: Path, out_pa
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.9))
 
-    # Left: Loop Checkpointing VRAM & Throughput Tradeoff
     ax1.plot(passes, [r["peak_vram_gb"] for r in no_ckpt], "o-", color="#dc2626", linewidth=2.2, label="Peak VRAM (no loop_ckpt)")
     ax1.plot(passes, [r["peak_vram_gb"] for r in yes_ckpt], "s-", color="#0d9488", linewidth=2.2, label="Peak VRAM (loop_checkpointing=True)")
     for i, p in enumerate(passes):
@@ -233,7 +220,7 @@ def plot_loop_ablation_and_lora(ablation_json: Path, finetune_json: Path, out_pa
     ax1.set_xticklabels(eff_labels)
     ax1.set_ylabel("Peak Allocated VRAM (GB)")
     ax1.set_ylim(55, 148)
-    ax1.set_title("Looped-Depth VRAM Scaling (4.54B Physical Weights)")
+    ax1.set_title("Looped Depth VRAM Scaling (4.54B Physical Weights)")
 
     ax1_r = ax1.twinx()
     ax1_r.spines["top"].set_visible(False)
@@ -246,11 +233,10 @@ def plot_loop_ablation_and_lora(ablation_json: Path, finetune_json: Path, out_pa
     l2, lb2 = ax1_r.get_legend_handles_labels()
     ax1.legend(l1 + l2, lb1 + lb2, loc="upper left", fontsize=8)
 
-    # Right: Real 26.4B Inkling-2-Mini LoRA SFT loss convergence
     ft_steps = np.arange(1, len(ft["losses"]) + 1)
     ax2.plot(ft_steps, ft["losses"], "o-", color="#7c3aed", linewidth=2.2, markersize=4.5)
-    ax2.set_xlabel("LoRA Fine-Tuning Step (rank=16, 12.34M trainable / 26.08B total)")
-    ax2.set_ylabel("SFT Cross-Entropy Loss")
+    ax2.set_xlabel("LoRA Fine Tuning Step (rank=16, 12.34M trainable / 26.08B total)")
+    ax2.set_ylabel("SFT Cross Entropy Loss")
     ax2.set_title(f"26.4B Inkling-2-Mini LoRA SFT on Single MI300X ({ft['peak_vram_gb']:.2f} GB VRAM)")
     ax2.annotate(
         f"Init: {ft['initial_loss']:.2f}",
@@ -278,8 +264,8 @@ def plot_loop_ablation_and_lora(ablation_json: Path, finetune_json: Path, out_pa
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--scratch-dir", default="/root/.gemini/antigravity-cli/brain/c89a0c2c-eb34-4e1c-93d5-ed7135792540/scratch")
+    p = argparse.ArgumentParser(description="Generate benchmark and training charts under assets/")
+    p.add_argument("--scratch-dir", default="runs")
     p.add_argument("--assets-dir", default="assets")
     args = p.parse_args()
 

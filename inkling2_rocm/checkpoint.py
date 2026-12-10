@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Checkpoint loader (NVFP4 + MXFP8 + BF16/FP32) and QAT/STE utilities for Inkling-2-Mini."""
+"""Checkpoint loader (NVFP4, MXFP8, BF16, FP32) and quantization aware training utilities."""
 
 from __future__ import annotations
 
@@ -29,13 +15,17 @@ from .config import Inkling2LoopConfig
 from .model import Inkling2LoopForCausalLM, MoEExperts, get_hip_ops
 
 
+# Exact lookup table for OCP E2M1 4 bit floating point nibble codes 0..15.
+# Codes 0..7 encode positive magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+# codes 8..15 mirror them with a negative sign bit.
 E2M1_VALUES = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
 
-# Submodules kept in FP32 when casting the rest of the model to bfloat16,
-# matching upstream Inkling2LoopPreTrainedModel._keep_in_fp32_modules*.
+# Submodules retained in FP32 when casting the model to bfloat16.
+# Small router gates, depthwise convolutions, and Attention Residual queries
+# lose stability under low precision truncation, matching the official model.
 FP32_PARAM_PATTERNS = (
     "e_score_correction_bias",
     "mlp.gate.weight",
@@ -52,7 +42,7 @@ FP32_PARAM_PATTERNS = (
 
 
 def cast_model_mixed_precision(model: nn.Module, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
-    """Cast model weights to ``dtype`` while keeping numerically sensitive params in FP32."""
+    """Cast model parameters and buffers to `dtype` while leaving sensitive layers in FP32."""
     for name, param in model.named_parameters():
         target = torch.float32 if any(pat in name for pat in FP32_PARAM_PATTERNS) else dtype
         if param.dtype != target:
@@ -65,6 +55,7 @@ def cast_model_mixed_precision(model: nn.Module, dtype: torch.dtype = torch.bflo
 
 
 def _deinterleave_dim1(tensor: torch.Tensor) -> torch.Tensor:
+    """Separate interleaved checkpoint `[gate_0, up_0, gate_1, up_1, ...]` rows into `[gate, up]`."""
     shape = list(tensor.shape)
     shape[1:2] = [shape[1] // 2, 2]
     return tensor.reshape(shape).transpose(1, 2).reshape(tensor.shape).contiguous()
@@ -79,17 +70,23 @@ def dequantize_nvfp4_experts(
     chunk_experts: int = 16,
     cast_scales_to_out_dtype: bool = False,
 ) -> torch.Tensor:
-    """Dequantize packed NVFP4 (E2M1) expert weights on ``weight_u8.device``.
+    """Reconstruct dense expert matrices from packed NVFP4 (E2M1) checkpoint tensors.
+
+    NVFP4 stores two 4 bit weights per byte along the last dimension (`[E, R, C // 2]`),
+    one OCP E4M3FN local scale per 16 elements (`[E, R, C // 16]`), and a per expert
+    scalar multiplier `amax / denominator`. When custom HIP kernels are active on GPU
+    and FP32 scale arithmetic is selected, decoding runs directly inside HIP.
 
     Args:
-        weight_u8: ``uint8`` tensor of shape ``[E, R, C // 2]`` (low nibble = even col, high = odd).
-        scale_fp8: ``float8_e4m3fn`` tensor of shape ``[E, R, C // 16]``.
-        amax: ``float32`` tensor of shape ``[E]``.
-        denominator: ``float32`` scalar/tensor of shape ``[1]`` or ``[E]``.
-        out_dtype: Target floating-point dtype.
-        chunk_experts: Number of experts processed per chunk to bound peak scratch memory.
-        cast_scales_to_out_dtype: Match upstream ``transformers`` loader which casts source
-            scale/amax tensors to ``out_dtype`` prior to dequantization.
+        weight_u8: Packed uint8 tensor of shape `[E, R, C // 2]`. Even columns live in
+            the low 4 bits (`code & 0xF`) and odd columns live in the high 4 bits (`code >> 4`).
+        scale_fp8: Local block scale tensor in `float8_e4m3fn` with shape `[E, R, C // 16]`.
+        amax: Per expert FP32 magnitude factor `[E]`.
+        denominator: Global scalar divisor (`6.0 * 448.0 = 2688.0`) in FP32.
+        out_dtype: Destination floating point dtype for dense weights.
+        chunk_experts: Number of experts unpacked per loop iteration to cap scratch memory.
+        cast_scales_to_out_dtype: Cast scale tensors to `out_dtype` first when matching
+            reference BF16 checkpoint loading order bit for bit.
     """
     device = weight_u8.device
     hip_ops = get_hip_ops()
@@ -101,13 +98,15 @@ def dequantize_nvfp4_experts(
         and hasattr(hip_ops, "nvfp4_dequantize")
     ):
         return hip_ops.nvfp4_dequantize(weight_u8, scale_fp8, amax, denominator)
+
     num_experts, rows, packed_cols = weight_u8.shape
     cols = packed_cols * 2
     output = torch.empty((num_experts, rows, cols), dtype=out_dtype, device=device)
 
+    # Precompute a 256 entry pair lookup table mapping every packed byte to `[low, high]`.
     e2m1_lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
     byte_vals = torch.arange(256, device=device)
-    byte_lut = torch.stack((e2m1_lut[byte_vals & 0xF], e2m1_lut[byte_vals >> 4]), dim=-1)  # (256, 2)
+    byte_lut = torch.stack((e2m1_lut[byte_vals & 0xF], e2m1_lut[byte_vals >> 4]), dim=-1)
     if cast_scales_to_out_dtype:
         amax = amax.to(out_dtype)
         denominator = denominator.to(out_dtype)
@@ -117,7 +116,7 @@ def dequantize_nvfp4_experts(
     for start in range(0, num_experts, chunk_experts):
         sl = slice(start, start + chunk_experts)
         codes = weight_u8[sl].to(torch.int64)
-        bscale = scale_fp8[sl].float()  # (c, R, C//16)
+        bscale = scale_fp8[sl].float()
         vals = byte_lut[codes].view(*bscale.shape, 16) * bscale.unsqueeze(-1)
         vals = vals * expert_factor[sl]
         output[sl] = vals.reshape(-1, rows, cols).to(out_dtype)
@@ -130,7 +129,10 @@ def dequantize_mxfp8_experts(
     out_dtype: torch.dtype = torch.bfloat16,
     chunk_experts: int = 16,
 ) -> torch.Tensor:
-    """Dequantize MXFP8 (E4M3 + UE8M0 block-32 scale) expert weights."""
+    """Dequantize MXFP8 expert weights stored as OCP E4M3 values plus UE8M0 power of two scales.
+
+    Each group of 32 columns shares a single 8 bit biased exponent `E` representing `2^(E - 127)`.
+    """
     device = weight_fp8.device
     num_experts, rows, cols = weight_fp8.shape
     output = torch.empty((num_experts, rows, cols), dtype=out_dtype, device=device)
@@ -146,9 +148,11 @@ def dequantize_mxfp8_experts(
 def quantize_to_nvfp4(
     weight: torch.Tensor, group_size: int = 16, chunk_experts: int = 16
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack a 3D expert tensor ``[E, R, C]`` into native NVFP4 representation.
+    """Encode a 3D expert tensor `[E, R, C]` into native packed NVFP4 components.
 
-    Returns ``(packed_u8, scale_fp8, amax, outer_scale_denominator)``.
+    Returns `(packed_u8, scale_fp8, amax, outer_scale_denominator)`. Each 16 element
+    subgroup computes a local E4M3FN scale normalized by `(amax / 2688.0)`, then snaps
+    every normalized weight to the nearest E2M1 representative before nibble packing.
     """
     assert weight.ndim == 3 and weight.shape[-1] % group_size == 0
     num_experts, rows, cols = weight.shape
@@ -181,7 +185,11 @@ def quantize_to_nvfp4(
 
 
 def nvfp4_fake_quant_ste(weight: torch.Tensor) -> torch.Tensor:
-    """Differentiable Straight-Through Estimator (STE) for NVFP4 expert weights."""
+    """Apply NVFP4 quantization in the forward pass while passing gradients straight through.
+
+    When running on ROCm GPU with HIP kernels enabled, uses the wavefront64 shuffle
+    kernel instead of materializing intermediate quantized arrays.
+    """
     hip_ops = get_hip_ops()
     if hip_ops is not None and hasattr(hip_ops, "nvfp4_ste_fake_quant") and weight.is_cuda:
         return hip_ops.nvfp4_ste_fake_quant(weight)
@@ -192,7 +200,7 @@ def nvfp4_fake_quant_ste(weight: torch.Tensor) -> torch.Tensor:
 
 
 def mxfp8_fake_quant_ste(weight: torch.Tensor, group_size: int = 32) -> torch.Tensor:
-    """Differentiable Straight-Through Estimator (STE) for MXFP8 expert weights."""
+    """Apply MXFP8 block 32 fake quantization in forward and pass gradients unchanged in backward."""
     hip_ops = get_hip_ops()
     if hip_ops is not None and hasattr(hip_ops, "mxfp8_ste_fake_quant") and weight.is_cuda and group_size == 32:
         return hip_ops.mxfp8_ste_fake_quant(weight)
@@ -209,7 +217,7 @@ def mxfp8_fake_quant_ste(weight: torch.Tensor, group_size: int = 32) -> torch.Te
 
 
 class QATMoEExperts(MoEExperts):
-    """MoEExperts wrapper supporting STE fake-quantization for NVFP4 / MXFP8 QAT."""
+    """Expert container that applies NVFP4 or MXFP8 STE fake quantization prior to GEMM dispatch."""
 
     def __init__(self, config: Inkling2LoopConfig, layer_idx: int, quant_format: str = "nvfp4") -> None:
         super().__init__(config, layer_idx=layer_idx)
@@ -224,9 +232,10 @@ class QATMoEExperts(MoEExperts):
 
 
 def enable_qat(model: Inkling2LoopForCausalLM, qat_mode: str = "mixed") -> Inkling2LoopForCausalLM:
-    """Replace ``MoEExperts`` modules in-place with STE QAT wrappers.
+    """Wrap every layer's `MoEExperts` with STE fake quantization sharing the original weights.
 
-    ``mixed`` matches Inkling-2-Mini's native split: NVFP4 on layers 0..19 and MXFP8 on 20..23.
+    Under `mixed` mode, the first 5/6 of decoder layers (layers 0 to 19 out of 24) emulate
+    NVFP4 and the remaining layers emulate MXFP8, mirroring the published checkpoint layout.
     """
     n_layers = model.config.num_hidden_layers
     nvfp4_cutoff = max(1, (n_layers * 5) // 6)
@@ -246,6 +255,7 @@ def enable_qat(model: Inkling2LoopForCausalLM, qat_mode: str = "mixed") -> Inkli
 
 
 def resolve_checkpoint_dir(repo_or_path: str | Path) -> Path:
+    """Resolve a local directory or download weights from Hugging Face Hub."""
     p = Path(repo_or_path)
     if p.exists():
         return p
@@ -255,7 +265,10 @@ def resolve_checkpoint_dir(repo_or_path: str | Path) -> Path:
 
 
 def _map_non_expert_key(hf_key: str) -> str | None:
-    """Map an official HF checkpoint key under ``model.llm.`` to ``Inkling2LoopForCausalLM``."""
+    """Translate an official checkpoint key under `model.llm.` to `Inkling2LoopForCausalLM`.
+
+    Vision backbone parameters and auxiliary drafter keys return `None` and are ignored.
+    """
     if not hf_key.startswith("model.llm."):
         return None
 
@@ -271,6 +284,7 @@ def _map_non_expert_key(hf_key: str) -> str | None:
     if k == "attn_res.output_query":
         return "model.final_input.query"
 
+    # Official `attn_queries.{i}` weights feed layer i + 1 because layer 0 has no prior AttnRes state.
     m = re.match(r"^attn_res\.attn_queries\.(\d+)$", k)
     if m:
         return f"model.layers.{int(m.group(1)) + 1}.attention_input.query"
@@ -282,7 +296,7 @@ def _map_non_expert_key(hf_key: str) -> str | None:
     if not k.startswith("layers."):
         return None
 
-    # Layer-local key transformations
+    # Rewrite per layer controller, router, attention, and short convolution paths.
     k = k.replace("controllers.attn.", "q_message_gate.")
     k = k.replace("controllers.k.", "k_message_gate.")
     k = k.replace("controllers.v.", "v_message_gate.")
@@ -323,10 +337,12 @@ def load_inkling2_checkpoint(
     match_hf_dequant: bool = False,
     **config_overrides: Any,
 ) -> Inkling2LoopForCausalLM:
-    """Load the official Inkling-2-Mini checkpoint into ``Inkling2LoopForCausalLM``.
+    """Load `thinkingmachines/Inkling-2-Mini` directly into `Inkling2LoopForCausalLM`.
 
-    Dequantizes NVFP4 (layers 0..19) and MXFP8 (layers 20..23) experts directly on ``device``,
-    unpads ``lm_head.weight`` to ``unpadded_vocab_size``, and merges cross-pass queries.
+    Allocates the model on the meta device first to avoid CPU bloat, materializes target
+    precision buffers on `device`, dequantizes NVFP4 (layers 0 to 19) and MXFP8
+    (layers 20 to 23) experts, slices `lm_head.weight` to `unpadded_vocab_size`, and
+    combines loop message queries into `[num_passes - 1, 4, hidden_size]`.
     """
     ckpt_dir = resolve_checkpoint_dir(repo_or_path)
     config = Inkling2LoopConfig.from_hf_config(ckpt_dir / "config.json", **config_overrides)
@@ -346,7 +362,6 @@ def load_inkling2_checkpoint(
     if not safetensor_files:
         raise FileNotFoundError(f"No model*.safetensors found in {ckpt_dir}")
 
-    # Collect raw tensors per file (single shard for Inkling-2-Mini)
     dequant_device = torch.device(device)
     loaded_targets: set[str] = set()
 
@@ -354,7 +369,8 @@ def load_inkling2_checkpoint(
         with safe_open(str(sf_path), framework="pt", device="cpu") as f:
             keys = set(f.keys())
 
-            # 1. Cross-pass message queries
+            # Step 1: Assemble cross pass message queries into [passes - 1, 4, hidden_size] ordering:
+            # Q query first, then K and V queries, then MLP query last.
             q_key = "model.llm.middle_cycle_cross_pass_queries"
             kv_key = "model.llm.middle_cycle_cross_pass_kv_queries"
             if q_key in keys and kv_key in keys:
@@ -365,7 +381,7 @@ def load_inkling2_checkpoint(
                 tgt.data.copy_(merged.to(device=dequant_device, dtype=tgt.dtype))
                 loaded_targets.add("model.message_input.query")
 
-            # 2. Layer experts (NVFP4 or MXFP8 or BF16)
+            # Step 2: Unpack NVFP4, MXFP8, or dense BF16 expert projections and deinterleave w13 rows.
             for layer_idx in range(config.num_hidden_layers):
                 prefix = f"model.llm.layers.{layer_idx}.mlp.experts"
                 w13_k = f"{prefix}.w13_weight"
@@ -423,7 +439,7 @@ def load_inkling2_checkpoint(
                     param_and_buf[tgt_name].data.copy_(w2_dq)
                     loaded_targets.add(tgt_name)
 
-            # 3. Remaining non-expert parameters
+            # Step 3: Load remaining embeddings, layer norms, projections, gates, and LM head.
             for hf_key in keys:
                 if ".mlp.experts." in hf_key or "middle_cycle_cross_pass" in hf_key:
                     continue

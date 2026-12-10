@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Autograd-enabled HIP kernel dispatchers for Inkling-2-Mini with PyTorch fallbacks."""
+"""PyTorch autograd bridges to custom `gfx942` HIP kernels with CPU fallbacks."""
 
 from __future__ import annotations
 
@@ -26,14 +12,16 @@ from .build import load_hip_extension
 
 
 def _ext() -> Any:
+    """Load or return the cached compiled HIP extension module."""
     return load_hip_extension(force_rebuild=False)
 
 
-# ---------------------------------------------------------------------------
-# 1. Softcapped SwiGLU
-# ---------------------------------------------------------------------------
+# Softcapped SwiGLU activation
+
 
 class _SoftcappedSwiGLUFunction(torch.autograd.Function):
+    """Custom autograd node saving only the concatenated `[..., 2 * I]` projection."""
+
     @staticmethod
     def forward(ctx, gate_up: torch.Tensor, cap_g: float, cap_u: float) -> torch.Tensor:
         ext = _ext()
@@ -52,7 +40,7 @@ class _SoftcappedSwiGLUFunction(torch.autograd.Function):
 
 
 def softcapped_swiglu_fused(gate_up: torch.Tensor, cap_g: float = 4.0, cap_u: float = 25.0) -> torch.Tensor:
-    """Fused SoftcappedSwiGLU operating on concatenated ``[..., 2 * I]`` tensor."""
+    """Compute `cap_g * tanh(g / cap_g) * sigmoid(g) * cap_u * tanh(u / cap_u)` on `[..., 2 * I]`."""
     if gate_up.is_cuda:
         return _SoftcappedSwiGLUFunction.apply(gate_up, cap_g, cap_u)
     gate, up = gate_up.chunk(2, dim=-1)
@@ -61,31 +49,20 @@ def softcapped_swiglu_fused(gate_up: torch.Tensor, cap_g: float = 4.0, cap_u: fl
 
 
 def softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor, cap_g: float = 4.0, cap_u: float = 25.0) -> torch.Tensor:
-    """Fused SoftcappedSwiGLU taking ``(gate, up)`` tensors."""
+    """Compute fused SoftcappedSwiGLU from separate `(gate, up)` slices."""
     if gate.is_cuda:
-        # Check if gate & up are contiguous slices of the same [..., 2*I] tensor
-        inter = gate.shape[-1]
-        if (
-            gate.is_contiguous()
-            and up.is_contiguous()
-            and gate.shape == up.shape
-            and gate.untyped_storage().data_ptr() == up.untyped_storage().data_ptr()
-            and (up.data_ptr() - gate.data_ptr()) == inter * gate.element_size()
-        ):
-            # Reconstruct zero-copy [..., 2*I] view only if rows are packed together (single row or matching stride)
-            if gate.dim() == 1 or gate.stride(-2) == 2 * inter:
-                pass
         gate_up = torch.cat([gate, up], dim=-1)
         return _SoftcappedSwiGLUFunction.apply(gate_up, cap_g, cap_u)
     g, u = gate.float(), up.float()
     return (torch.tanh(g / cap_g) * cap_g * torch.sigmoid(g) * torch.tanh(u / cap_u) * cap_u).to(gate.dtype)
 
 
-# ---------------------------------------------------------------------------
-# 2. Block Attention Residuals (AttnRes) & Cross-Pass Message AttnRes
-# ---------------------------------------------------------------------------
+# Block Attention Residuals and cross pass Message Attention Residuals
+
 
 class _BlockAttnResFunction(torch.autograd.Function):
+    """Autograd bridge caching RMS inverse norms and softmax weights for backward."""
+
     @staticmethod
     def forward(
         ctx,
@@ -116,7 +93,7 @@ def block_attn_res(
     query: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Fused Attention Residuals returning FP32 ``[..., num_queries, hidden_size]``."""
+    """Aggregate block history and current partial state via RMS normalized depth attention."""
     if block_states.is_cuda:
         return _BlockAttnResFunction.apply(block_states, partial_state, query, eps)
     stacked = torch.cat([block_states, partial_state.unsqueeze(-2)], dim=-2).float()
@@ -128,11 +105,12 @@ def block_attn_res(
     return torch.matmul(weights, normed)
 
 
-# ---------------------------------------------------------------------------
-# 3. Fused Causal ShortConv1D + Residual Scaling
-# ---------------------------------------------------------------------------
+# Causal depthwise ShortConv1D with residual scaling
+
 
 class _ShortConv1DFunction(torch.autograd.Function):
+    """Autograd bridge for `(B, S, C)` causal depthwise convolution without transposes."""
+
     @staticmethod
     def forward(
         ctx,
@@ -160,11 +138,10 @@ def short_conv1d(
     weight: torch.Tensor,
     conv_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Causal depthwise ShortConv1D + residual scaling in ``(B, S, C)`` layout."""
+    """Apply causal depthwise convolution plus unmasked residual scaled by `1 / sqrt(K + 1)`."""
     if x.is_cuda and weight.shape[-1] <= 8:
         w2d = weight.squeeze(1) if weight.dim() == 3 else weight
-        out = _ShortConv1DFunction.apply(x, w2d, conv_mask)
-        return out
+        return _ShortConv1DFunction.apply(x, w2d, conv_mask)
     k = weight.shape[-1]
     w2d = weight.squeeze(1) if weight.dim() == 3 else weight
     input_dtype = x.dtype
@@ -177,9 +154,8 @@ def short_conv1d(
     return ((conv_out.transpose(1, 2) + res) / math.sqrt(k + 1)).to(input_dtype)
 
 
-# ---------------------------------------------------------------------------
-# 4. Native Mixed Low-Bit (NVFP4 & MXFP8) Dequant & STE QAT
-# ---------------------------------------------------------------------------
+# Native mixed low bit (NVFP4 and MXFP8) dequantization and STE quantization
+
 
 def nvfp4_dequantize(
     weight_u8: torch.Tensor,
@@ -187,6 +163,7 @@ def nvfp4_dequantize(
     amax: torch.Tensor,
     denom: torch.Tensor,
 ) -> torch.Tensor:
+    """Unpack NVFP4 nibble weights and FP8 block scales into BF16 on GPU or CPU."""
     if weight_u8.is_cuda:
         return _ext().nvfp4_dequant(weight_u8, scale_fp8, amax, denom)
     from ..checkpoint import dequantize_nvfp4_experts
@@ -195,6 +172,8 @@ def nvfp4_dequantize(
 
 
 class _NVFP4STEFunction(torch.autograd.Function):
+    """Quantize weights to NVFP4 on forward and preserve identity gradients on backward."""
+
     @staticmethod
     def forward(ctx, weight: torch.Tensor) -> torch.Tensor:
         return _ext().nvfp4_ste_fake_quant(weight)
@@ -205,6 +184,8 @@ class _NVFP4STEFunction(torch.autograd.Function):
 
 
 class _MXFP8STEFunction(torch.autograd.Function):
+    """Quantize weights to MXFP8 on forward and preserve identity gradients on backward."""
+
     @staticmethod
     def forward(ctx, weight: torch.Tensor) -> torch.Tensor:
         return _ext().mxfp8_ste_fake_quant(weight)
@@ -215,7 +196,7 @@ class _MXFP8STEFunction(torch.autograd.Function):
 
 
 def nvfp4_ste_fake_quant(weight: torch.Tensor) -> torch.Tensor:
-    """Zero-scratch gfx942 HIP NVFP4 STE fake-quantization (forward + STE backward)."""
+    """Scratch free wavefront64 HIP NVFP4 straight through fake quantization."""
     if weight.is_cuda and weight.dim() == 3 and weight.shape[-1] % 16 == 0:
         return _NVFP4STEFunction.apply(weight)
     from ..checkpoint import nvfp4_fake_quant_ste
@@ -224,7 +205,7 @@ def nvfp4_ste_fake_quant(weight: torch.Tensor) -> torch.Tensor:
 
 
 def mxfp8_ste_fake_quant(weight: torch.Tensor) -> torch.Tensor:
-    """Zero-scratch gfx942 HIP MXFP8 STE fake-quantization (forward + STE backward)."""
+    """Scratch free wavefront64 HIP MXFP8 straight through fake quantization."""
     if weight.is_cuda and weight.shape[-1] % 32 == 0:
         return _MXFP8STEFunction.apply(weight)
     from ..checkpoint import mxfp8_fake_quant_ste
@@ -232,7 +213,12 @@ def mxfp8_ste_fake_quant(weight: torch.Tensor) -> torch.Tensor:
     return mxfp8_fake_quant_ste(weight)
 
 
+# Fused CDNA3 MFMA FlashAttention with conditioned relative bias and sinks
+
+
 class _SinkRelBiasAttnFunction(torch.autograd.Function):
+    """Autograd bridge for fused causal or sliding window attention with sinks and RelBias."""
+
     @staticmethod
     def forward(
         ctx,
@@ -246,7 +232,7 @@ class _SinkRelBiasAttnFunction(torch.autograd.Function):
         attn_scale: float,
     ) -> torch.Tensor:
         ext = _ext()
-        # Accept sinks as (B, H, S, 1) or (B, H, S)
+        # The HIP kernel indexes sinks as 3D [B, H_q, S].
         sinks_3d = sinks.squeeze(-1) if sinks.dim() == 4 else sinks
         out, lse = ext.sink_relbias_attn_fwd(
             query, key, value, rel_logits, sinks_3d, k_mask, int(sliding_window), float(attn_scale)
@@ -290,13 +276,18 @@ def sink_relbias_attention(
     sliding_window: int | None,
     scaling: float,
 ) -> torch.Tensor:
-    """CDNA3 MFMA FlashAttention with conditioned RelBias + per-token attention sinks."""
+    """Compute attention with unmasked per token sinks and optional relative distance bias.
+
+    When running BF16 with head dimension 64 or 128 on ROCm GPU, dispatches directly
+    to custom CDNA3 MFMA kernels that read `rel_logits` on the fly without materializing
+    an `[B, H_q, S, S]` score or bias tensor. On CPU or unsupported dtypes, falls back
+    to explicit `torch.gather` plus reference PyTorch attention.
+    """
     head_dim = query.shape[-1]
     if query.is_cuda and query.dtype == torch.bfloat16 and head_dim in (64, 128):
         win = 0 if sliding_window is None else int(sliding_window)
         return _SinkRelBiasAttnFunction.apply(query, key, value, rel_logits, sinks, k_mask, win, float(scaling))
 
-    # Pure-PyTorch fallback (computes explicit rel_distance gather)
     from ..model import build_masks_and_distances, sink_attention_forward
 
     b, h_q, s, _ = query.shape
@@ -319,7 +310,7 @@ def sink_relbias_attention(
 
 
 class HipKernelBundle:
-    """Namespace registered into ``model.set_hip_ops`` when HIP acceleration is enabled."""
+    """Method bundle registered with `model.set_hip_ops` when HIP acceleration is active."""
 
     softcapped_swiglu = staticmethod(softcapped_swiglu)
     softcapped_swiglu_fused = staticmethod(softcapped_swiglu_fused)
@@ -332,7 +323,7 @@ class HipKernelBundle:
 
 
 def enable_hip_kernels(verify_compile: bool = True) -> HipKernelBundle:
-    """Compile/load gfx942 HIP kernels and register them globally with ``model.py``."""
+    """Compile or load `gfx942` HIP kernels and register them globally with `model.py`."""
     from ..model import set_hip_ops
 
     if verify_compile:

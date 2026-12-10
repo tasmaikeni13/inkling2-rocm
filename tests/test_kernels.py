@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Numerical parity tests (Forward + Backward) for gfx942 HIP kernels."""
+"""Forward and backward numerical parity tests for all custom gfx942 HIP kernels."""
 
 from __future__ import annotations
 
@@ -72,10 +58,11 @@ def _ref_short_conv1d(x: torch.Tensor, weight: torch.Tensor, conv_mask: torch.Te
 @pytest.mark.parametrize("shape", [(128, 1152), (512, 2304), (37, 259)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_softcapped_swiglu_fwd_bwd(shape, dtype):
+    """Compare aligned and unaligned SoftcappedSwiGLU forward and backward outputs."""
     torch.manual_seed(42)
     rows, inter = shape
     gu_ref = torch.randn(rows, 2 * inter, device="cuda", dtype=dtype) * 2.5
-    # Test extreme saturation region on first row
+    # Exercise extreme positive, extreme negative, and zero boundary regions on row 0.
     with torch.no_grad():
         gu_ref[0, : min(16, inter)] = 18.0
         gu_ref[0, inter : inter + min(16, inter)] = -18.0
@@ -96,7 +83,7 @@ def test_softcapped_swiglu_fwd_bwd(shape, dtype):
     assert torch.allclose(out_hip, out_ref, atol=atol, rtol=rtol)
     assert torch.allclose(gu_hip.grad, gu_ref.grad, atol=atol, rtol=rtol)
 
-    # Also verify non-fused (gate, up) entrypoint
+    # Also validate the separate (gate, up) signature.
     g2 = g_ref.detach().clone().requires_grad_(True)
     u2 = u_ref.detach().clone().requires_grad_(True)
     out2 = hip_softcapped_swiglu(g2, u2, 4.0, 25.0)
@@ -107,6 +94,7 @@ def test_softcapped_swiglu_fwd_bwd(shape, dtype):
 @pytest.mark.parametrize("cfg", [(2, 64, 4, 1, 2304), (3, 17, 5, 3, 129), (4, 128, 4, 2, 1024)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_block_attn_res_fwd_bwd(cfg, dtype):
+    """Test single query, multi query Q=2 register path, and Q=3 general path for BlockAttnRes."""
     torch.manual_seed(123)
     B, S, M, Q, D = cfg
     bs_ref = (torch.randn(B, S, M, D, device="cuda", dtype=dtype) * 0.5).requires_grad_(True)
@@ -137,6 +125,7 @@ def test_block_attn_res_fwd_bwd(cfg, dtype):
 @pytest.mark.parametrize("use_mask", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_short_conv1d_fwd_bwd(cfg, use_mask, dtype):
+    """Verify sequence tiled ShortConv1D across aligned channels, odd widths, and padding masks."""
     torch.manual_seed(77)
     B, S, C, K = cfg
     x_ref = (torch.randn(B, S, C, device="cuda", dtype=dtype) * 0.5).requires_grad_(True)
@@ -165,11 +154,9 @@ def test_short_conv1d_fwd_bwd(cfg, use_mask, dtype):
 
 
 def test_nvfp4_dequant_exhaustive_fp8_and_shapes():
+    """Verify bit exact NVFP4 decoding over all 254 finite OCP E4M3FN scales and scalar fallback."""
     torch.manual_seed(99)
-    # 1. Exhaustive check across all 254 non-NaN OCP E4M3FN byte patterns + all 16 E2M1 nibbles
     valid_fp8_bytes = torch.tensor([i for i in range(256) if (i & 0x7F) != 0x7F], device="cuda", dtype=torch.uint8)
-    # Pad to 16 experts x 16 rows x 16 scale cols
-    n_bytes = valid_fp8_bytes.numel()  # 254
     scale_u8 = valid_fp8_bytes.repeat(4)[: 16 * 16].view(2, 8, 16)
     scale_fp8 = scale_u8.view(torch.float8_e4m3fn)
     weight_u8 = torch.randint(0, 256, (2, 8, 128), device="cuda", dtype=torch.uint8)
@@ -181,8 +168,7 @@ def test_nvfp4_dequant_exhaustive_fp8_and_shapes():
     assert hip.dtype == torch.bfloat16
     assert torch.equal(hip, ref), f"Max diff: {(hip.float() - ref.float()).abs().max()}"
 
-    # 2. Non-aligned scalar fallback path (PC % 4 != 0, e.g. PC=10 -> C=20? Keep SC consistent with PC//8)
-    w_unaligned = torch.randint(0, 256, (3, 5, 16), device="cuda", dtype=torch.uint8)[:, :, :12]  # PC=12 still %4==0
+    # Validate scalar kernel when packed columns are not a multiple of 8.
     w_odd = torch.randint(0, 256, (3, 5, 10), device="cuda", dtype=torch.uint8)
     s_odd = torch.ones((3, 5, 2), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
     amax_3 = torch.tensor([1.0, 2.5, 0.01], device="cuda", dtype=torch.float32)
@@ -197,15 +183,15 @@ def test_nvfp4_dequant_exhaustive_fp8_and_shapes():
 @pytest.mark.parametrize("shape", [(8, 64, 1152), (5, 17, 48)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_nvfp4_ste_fake_quant_fwd_bwd(shape, dtype):
+    """Compare wavefront shuffle NVFP4 STE kernel against reference quantization and identity grad."""
     torch.manual_seed(2026)
     w_ref = (torch.randn(*shape, device="cuda", dtype=dtype) * 0.5).requires_grad_(True)
-    # Include all-zero expert and extreme magnitude expert
+    # Include an all zero expert and an extreme outlier scale expert.
     with torch.no_grad():
         w_ref[0].zero_()
         w_ref[1, 0, :] *= 50.0
     w_hip = w_ref.detach().clone().requires_grad_(True)
 
-    # Compare against pure-PyTorch STE (executed inside checkpoint.py with hip_ops=None)
     from inkling2_rocm.checkpoint import quantize_to_nvfp4
     with torch.no_grad():
         packed, scale_fp8, amax, denom = quantize_to_nvfp4(w_ref)
@@ -216,7 +202,6 @@ def test_nvfp4_ste_fake_quant_fwd_bwd(shape, dtype):
     hip_out.backward(go)
 
     assert hip_out.dtype == dtype
-    # When weight is bf16, quantize_to_nvfp4 matches kernel bit-exact or within tiny ULP on tie boundaries
     diff = (hip_out.float() - ref_dq.float()).abs()
     mismatch_frac = (diff > 1e-2).float().mean().item()
     assert mismatch_frac == 0.0, f"Max diff={diff.max().item()}, mismatch_frac={mismatch_frac}"
@@ -226,6 +211,7 @@ def test_nvfp4_ste_fake_quant_fwd_bwd(shape, dtype):
 @pytest.mark.parametrize("shape", [(4, 64, 2304), (3, 19, 96)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_mxfp8_ste_fake_quant_fwd_bwd(shape, dtype):
+    """Compare single pass MXFP8 STE kernel against PyTorch reference and identity grad."""
     torch.manual_seed(303)
     w_ref = (torch.randn(*shape, device="cuda", dtype=dtype) * 0.5).requires_grad_(True)
     with torch.no_grad():
@@ -249,15 +235,16 @@ def test_mxfp8_ste_fake_quant_fwd_bwd(shape, dtype):
 @pytest.mark.parametrize(
     "cfg",
     [
-        (2, 12, 4, 128, 128, None, 64),   # Full causal, D=128, GQA 3x, S > R
-        (2, 24, 8, 256, 128, 96, 96),     # Exact Inkling-2-Mini GQA 24:8 D=128, sliding window=96
-        (2, 8, 4, 131, 64, None, 64),     # Non-aligned S=131, D=64, GQA 2x
-        (1, 8, 4, 193, 64, 72, 72),       # Non-aligned S=193 + sliding window=72, D=64
+        (2, 12, 4, 128, 128, None, 64),   # Full causal, D=128, GQA 3x, S exceeds R
+        (2, 24, 8, 256, 128, 96, 96),     # Inkling-2-Mini GQA 24:8 D=128, window 96
+        (2, 8, 4, 131, 64, None, 64),     # Unaligned length S=131, D=64, GQA 2x
+        (1, 8, 4, 193, 64, 72, 72),       # Unaligned length S=193, sliding window 72, D=64
     ],
 )
 @pytest.mark.parametrize("use_pad_mask", [False, True])
 @pytest.mark.parametrize("rel_dtype", [torch.bfloat16, torch.float32])
 def test_sink_relbias_attention_fwd_bwd(cfg, use_pad_mask, rel_dtype):
+    """Validate forward output and all five gradients (dQ, dK, dV, d_sinks, d_rel_logits)."""
     from inkling2_rocm.model import build_masks_and_distances, sink_attention_forward
 
     torch.manual_seed(942)
@@ -273,7 +260,7 @@ def test_sink_relbias_attention_fwd_bwd(cfg, use_pad_mask, rel_dtype):
     k_mask = None
     if use_pad_mask:
         k_mask = torch.ones(B, S, device="cuda", dtype=torch.bool)
-        # Mask leading tokens so earliest queries see ZERO valid keys (sink must carry denominator!)
+        # Mask leading positions so early queries see zero valid keys and depend purely on sinks.
         k_mask[0, :3] = False
         if B > 1:
             k_mask[-1, -17:] = False
@@ -284,7 +271,6 @@ def test_sink_relbias_attention_fwd_bwd(cfg, use_pad_mask, rel_dtype):
     rel_hip = rel_ref.detach().clone().requires_grad_(True)
     sinks_hip = sinks_ref.detach().clone().requires_grad_(True)
 
-    # Pure-PyTorch reference matching Inkling2Attention
     win_arg = window if window is not None else S + 1
     mask_map, dist_map, _ = build_masks_and_distances(S, q_ref.device, q_ref.dtype, win_arg, attention_mask=k_mask)
     m_key = "full_attention" if window is None else "sliding_attention"

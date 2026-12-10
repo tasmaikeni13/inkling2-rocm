@@ -1,16 +1,8 @@
-// Copyright 2026 Tasmai Keni
+// PyTorch tensor validation and stream dispatch glue for the gfx942 HIP kernel library.
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Host C++ code stays strictly separated inside this .cpp translation unit so every
+// device .hip file compiles cleanly with pure <hip/hip_runtime.h> headers and avoids
+// missing Thrust includes inside bundled PyTorch ROCm wheels.
 
 #include <torch/extension.h>
 #include <c10/hip/HIPStream.h>
@@ -19,6 +11,8 @@
 #include <cstdint>
 
 namespace inkling_hip {
+
+// Kernel launchers defined inside fused_loop_ops.hip, quant_ste_ops.hip, and sink_relbias_attn.hip.
 
 void launch_softcapped_swiglu_fwd(
     const void* gate_up, void* out, int64_t n_rows, int64_t inter_dim,
@@ -68,15 +62,13 @@ void launch_sink_relbias_attn_bwd(
     int B, int H_q, int H_kv, int S, int D, int R, int window, float attn_scale,
     bool rel_bf16, bool sink_bf16, hipStream_t stream);
 
-// ============================================================================
-// PyTorch Tensor Wrappers
-// ============================================================================
+// Softcapped SwiGLU host wrappers
 
 torch::Tensor softcapped_swiglu_fwd(torch::Tensor gate_up, double cap_g, double cap_u) {
-    TORCH_CHECK(gate_up.is_cuda(), "gate_up must be on CUDA/HIP");
+    TORCH_CHECK(gate_up.is_cuda(), "gate_up must reside on a ROCm/CUDA device");
     auto gu = gate_up.contiguous();
     int64_t last_dim = gu.size(-1);
-    TORCH_CHECK(last_dim % 2 == 0, "Last dimension must be even");
+    TORCH_CHECK(last_dim % 2 == 0, "Last dimension must be even for interleaved [gate, up]");
     int64_t inter_dim = last_dim / 2;
     int64_t n_rows = gu.numel() / last_dim;
 
@@ -96,7 +88,7 @@ torch::Tensor softcapped_swiglu_fwd(torch::Tensor gate_up, double cap_g, double 
 }
 
 torch::Tensor softcapped_swiglu_bwd(torch::Tensor grad_out, torch::Tensor gate_up, double cap_g, double cap_u) {
-    TORCH_CHECK(gate_up.is_cuda() && grad_out.is_cuda(), "Tensors must be on CUDA/HIP");
+    TORCH_CHECK(gate_up.is_cuda() && grad_out.is_cuda(), "Tensors must reside on a ROCm/CUDA device");
     auto gu = gate_up.contiguous();
     auto go = grad_out.contiguous();
     int64_t last_dim = gu.size(-1);
@@ -119,6 +111,8 @@ torch::Tensor softcapped_swiglu_bwd(torch::Tensor grad_out, torch::Tensor gate_u
     return (gu.scalar_type() == torch::kFloat32) ? gi_f : gi_f.to(gu.scalar_type());
 }
 
+// Block Attention Residual host wrappers
+
 std::vector<torch::Tensor> block_attn_res_fwd(
     torch::Tensor block_states, torch::Tensor partial, torch::Tensor query, double eps
 ) {
@@ -131,7 +125,7 @@ std::vector<torch::Tensor> block_attn_res_fwd(
     int D = static_cast<int>(p_c.size(-1));
     int Q = (q_f.dim() == 1) ? 1 : static_cast<int>(q_f.size(0));
     int N = M + 1;
-    TORCH_CHECK(N <= 16 && Q <= 8, "Exceeds MAX_BLOCKS=16 / MAX_QUERIES=8");
+    TORCH_CHECK(N <= 16 && Q <= 8, "Depth count exceeds kernel limit MAX_BLOCKS=16 / MAX_QUERIES=8");
     int64_t N_tok = p_c.numel() / D;
 
     auto out_sizes = p_c.sizes().vec();
@@ -183,6 +177,8 @@ std::vector<torch::Tensor> block_attn_res_bwd(
         return {d_bs.to(block_states.scalar_type()), d_p.to(partial.scalar_type()), d_q.to(query.scalar_type())};
     }
 
+    // Persistent workgroups store partial query gradients per CTA and reduce them afterwards
+    // without atomic contention; the register cached path overwrites every element cleanly.
     int grid = static_cast<int>(std::min<int64_t>(N_tok, 608));
     bool use_fast_reg = (bs_bf16 && p_bf16 && Q <= 2 && D <= 3072 && (D % 4 == 0) &&
                          ((M + 1) * D * 2 <= 49152));
@@ -206,6 +202,8 @@ std::vector<torch::Tensor> block_attn_res_bwd(
     };
 }
 
+// Causal ShortConv1D host wrappers
+
 torch::Tensor short_conv1d_fwd(
     torch::Tensor x, torch::Tensor weight, c10::optional<torch::Tensor> conv_mask
 ) {
@@ -216,7 +214,7 @@ torch::Tensor short_conv1d_fwd(
     int S = static_cast<int>(xc.size(1));
     int C = static_cast<int>(xc.size(2));
     int K = static_cast<int>(wc.size(-1));
-    TORCH_CHECK(K <= 8, "Kernel size must be <= 8");
+    TORCH_CHECK(K <= 8, "Causal convolution kernel size must be <= 8");
 
     const uint8_t* mptr = nullptr;
     torch::Tensor mc;
@@ -277,6 +275,8 @@ std::vector<torch::Tensor> short_conv1d_bwd(
     };
 }
 
+// Low bit quantization host wrappers
+
 torch::Tensor nvfp4_dequant(
     torch::Tensor weight_u8, torch::Tensor scale_fp8, torch::Tensor amax, torch::Tensor denom
 ) {
@@ -304,14 +304,15 @@ torch::Tensor nvfp4_dequant(
 }
 
 torch::Tensor nvfp4_ste_fake_quant(torch::Tensor weight) {
-    TORCH_CHECK(weight.is_cuda() && weight.dim() == 3, "Expected 3D CUDA tensor [E, R, C]");
-    TORCH_CHECK(weight.size(-1) % 16 == 0, "Last dim must be divisible by 16");
+    TORCH_CHECK(weight.is_cuda() && weight.dim() == 3, "Expected 3D GPU tensor [E, R, C]");
+    TORCH_CHECK(weight.size(-1) % 16 == 0, "Last dimension must be divisible by 16");
     auto wc = weight.contiguous();
     bool is_bf16 = (wc.scalar_type() == torch::kBFloat16);
     auto w_in = (is_bf16 || wc.scalar_type() == torch::kFloat32) ? wc : wc.to(torch::kFloat32);
 
     int64_t E = w_in.size(0);
     int64_t elems_per_exp = w_in.size(1) * w_in.size(2);
+    // Seed per expert absmax floor with 1e-12 before Pass 1 atomicMax reductions.
     auto amax = torch::full({E}, 1e-12f, w_in.options().dtype(torch::kFloat32));
     auto out = torch::empty_like(w_in);
 
@@ -322,7 +323,7 @@ torch::Tensor nvfp4_ste_fake_quant(torch::Tensor weight) {
 }
 
 torch::Tensor mxfp8_ste_fake_quant(torch::Tensor weight) {
-    TORCH_CHECK(weight.is_cuda() && weight.size(-1) % 32 == 0, "Last dim must be divisible by 32");
+    TORCH_CHECK(weight.is_cuda() && weight.size(-1) % 32 == 0, "Last dimension must be divisible by 32");
     auto wc = weight.contiguous();
     bool is_bf16 = (wc.scalar_type() == torch::kBFloat16);
     auto w_in = (is_bf16 || wc.scalar_type() == torch::kFloat32) ? wc : wc.to(torch::kFloat32);
@@ -334,6 +335,8 @@ torch::Tensor mxfp8_ste_fake_quant(torch::Tensor weight) {
     launch_mxfp8_ste_fake_quant(w_in.data_ptr(), out.data_ptr(), total, is_bf16, stream);
     return (out.scalar_type() == weight.scalar_type()) ? out : out.to(weight.scalar_type());
 }
+
+// Fused CDNA3 MFMA Sink + Relative Bias Attention host wrappers
 
 std::vector<torch::Tensor> sink_relbias_attn_fwd(
     torch::Tensor Q,
@@ -355,7 +358,7 @@ std::vector<torch::Tensor> sink_relbias_attn_fwd(
     int S = static_cast<int>(Qc.size(2));
     int D = static_cast<int>(Qc.size(3));
     int H_kv = static_cast<int>(Kc.size(1));
-    TORCH_CHECK(D == 64 || D == 128, "Only head_dim in {64, 128} supported by MFMA kernel");
+    TORCH_CHECK(D == 64 || D == 128, "MFMA attention kernel supports head_dim 64 or 128 only");
     TORCH_CHECK(H_q % H_kv == 0, "H_q must be divisible by H_kv");
 
     auto sc = sinks.contiguous();
@@ -381,6 +384,7 @@ std::vector<torch::Tensor> sink_relbias_attn_fwd(
         km_ptr = km_c.data_ptr<uint8_t>();
     }
 
+    // Kernel writes output directly in [B, S, H_q, D] layout ready for GatedOutputProjection.
     auto O = torch::empty({B, S, H_q, D}, Qc.options());
     auto LSE = torch::empty({B, H_q, S}, Qc.options().dtype(torch::kFloat32));
 
@@ -421,7 +425,7 @@ std::vector<torch::Tensor> sink_relbias_attn_bwd(
     int S = static_cast<int>(Qc.size(2));
     int D = static_cast<int>(Qc.size(3));
     int H_kv = static_cast<int>(Kc.size(1));
-    TORCH_CHECK(D == 64 || D == 128, "Only head_dim in {64, 128} supported");
+    TORCH_CHECK(D == 64 || D == 128, "MFMA attention kernel supports head_dim 64 or 128 only");
 
     auto sc = sinks.contiguous();
     bool sink_bf16 = (sc.scalar_type() == torch::kBFloat16);
@@ -439,6 +443,7 @@ std::vector<torch::Tensor> sink_relbias_attn_bwd(
         if (!rel_bf16 && rel_c.scalar_type() != torch::kFloat32) rel_c = rel_c.to(torch::kFloat32);
         rel_ptr = rel_c.data_ptr();
         R = static_cast<int>(rel_c.size(-1));
+        // Zero initialize because positions beyond valid causal distances contribute zero gradient.
         d_rel = torch::zeros_like(rel_c);
         drel_ptr = d_rel.data_ptr();
     } else {
@@ -494,8 +499,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("short_conv1d_fwd", &inkling_hip::short_conv1d_fwd, "Fused causal ShortConv1D forward (gfx942)");
     m.def("short_conv1d_bwd", &inkling_hip::short_conv1d_bwd, "Fused causal ShortConv1D backward (gfx942)");
     m.def("nvfp4_dequant", &inkling_hip::nvfp4_dequant, "Vectorized NVFP4 dequantize (gfx942)");
-    m.def("nvfp4_ste_fake_quant", &inkling_hip::nvfp4_ste_fake_quant, "Fused NVFP4 STE fake-quantize (gfx942)");
-    m.def("mxfp8_ste_fake_quant", &inkling_hip::mxfp8_ste_fake_quant, "Fused MXFP8 STE fake-quantize (gfx942)");
-    m.def("sink_relbias_attn_fwd", &inkling_hip::sink_relbias_attn_fwd, "CDNA3 MFMA fused Sink+RelBias FlashAttention forward (gfx942)");
-    m.def("sink_relbias_attn_bwd", &inkling_hip::sink_relbias_attn_bwd, "CDNA3 MFMA fused Sink+RelBias FlashAttention zero-atomic backward (gfx942)");
+    m.def("nvfp4_ste_fake_quant", &inkling_hip::nvfp4_ste_fake_quant, "Fused NVFP4 STE fake quantize (gfx942)");
+    m.def("mxfp8_ste_fake_quant", &inkling_hip::mxfp8_ste_fake_quant, "Fused MXFP8 STE fake quantize (gfx942)");
+    m.def("sink_relbias_attn_fwd", &inkling_hip::sink_relbias_attn_fwd, "CDNA3 MFMA fused Sink and RelBias FlashAttention forward (gfx942)");
+    m.def("sink_relbias_attn_bwd", &inkling_hip::sink_relbias_attn_bwd, "CDNA3 MFMA fused Sink and RelBias FlashAttention backward (gfx942)");
 }

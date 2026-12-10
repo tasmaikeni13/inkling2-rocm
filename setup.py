@@ -1,18 +1,10 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Package setup for inkling2-rocm.
 
-"""Package setup for inkling2-rocm (set INKLING_BUILD_HIP=1 for AOT gfx942 extension)."""
+Standard editable installs (`pip install -e .`) leave compiled HIP kernels out of
+the wheel so they compile lazily on first import into the user cache directory.
+Set `INKLING_BUILD_HIP=1` when building a wheel that bundles prebuilt `gfx942`
+machine code ahead of time.
+"""
 
 from __future__ import annotations
 
@@ -24,13 +16,18 @@ from setuptools import setup
 ext_modules = []
 cmdclass = {}
 
+# Opt into ahead of time compilation only when explicitly requested via env var.
+# This keeps plain editable installs fast and independent of system build tools.
 if os.environ.get("INKLING_BUILD_HIP", "0") == "1":
     from torch.utils.cpp_extension import BuildExtension, CUDAExtension
     from inkling2_rocm.kernels.build import get_hip_cflags, get_hip_ldflags
 
+    # Collect both device kernels (.hip) and the PyTorch C++ pybind11 host glue (.cpp).
     csrc_dir = Path("inkling2_rocm/kernels/csrc")
     sources = sorted(str(p) for p in csrc_dir.glob("*.hip")) + sorted(str(p) for p in csrc_dir.glob("*.cpp"))
     build_dir = Path("build/hip_aot")
+
+    # PyTorch names its GPU extension builder CUDAExtension even when targeting HIP under ROCm.
     ext_modules.append(
         CUDAExtension(
             name="inkling2_rocm._hip_kernels",

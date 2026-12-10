@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Zero-Megatron pure-PyTorch implementation of Inkling-2-Mini looped-MoE."""
+"""Standalone pure PyTorch implementation of the Inkling-2-Mini looped MoE text decoder."""
 
 from __future__ import annotations
 
@@ -27,22 +13,23 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from .config import Inkling2LoopConfig
 
 
-# Optional runtime hooks populated when HIP kernels are enabled and compiled.
+# Global dispatcher table populated at runtime when `enable_hip_kernels()` succeeds.
 _HIP_OPS: Any = None
 
 
 def set_hip_ops(ops: Any) -> None:
-    """Register or clear compiled HIP kernel dispatchers."""
+    """Register or clear the active HIP kernel bundle used by decoder layers."""
     global _HIP_OPS
     _HIP_OPS = ops
 
 
 def get_hip_ops() -> Any:
+    """Return the currently registered HIP kernel bundle, or None when running pure PyTorch."""
     return _HIP_OPS
 
 
 class RMSNorm(nn.Module):
-    """Weighted RMSNorm computing variance in FP32."""
+    """Root Mean Square LayerNorm computing variance in FP32 and scaling by learned weights."""
 
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -58,7 +45,7 @@ class RMSNorm(nn.Module):
 
 
 class UnweightedRMSNorm(nn.Module):
-    """Parameter-free RMSNorm computing variance in FP32."""
+    """Parameter free RMS normalization used inside Attention Residual and message gates."""
 
     def __init__(self, eps: float = 1e-6) -> None:
         super().__init__()
@@ -72,7 +59,7 @@ class UnweightedRMSNorm(nn.Module):
 
 
 class L2Clip(nn.Module):
-    """Scales each last-dim vector down to ``threshold`` if its L2 norm exceeds it."""
+    """Bound vector norms along the final dimension to `threshold` without shrinking smaller ones."""
 
     def __init__(self, threshold: float) -> None:
         super().__init__()
@@ -86,7 +73,7 @@ class L2Clip(nn.Module):
 
 
 class ScaledL2Clip(nn.Module):
-    """Per-head learned scaling followed by L2 norm clipping."""
+    """Apply learned per head scaling before capping vector L2 magnitude at `threshold`."""
 
     def __init__(self, num_heads: int, head_dim: int, threshold: float) -> None:
         super().__init__()
@@ -101,7 +88,7 @@ class ScaledL2Clip(nn.Module):
 
 
 class LogScale(nn.Module):
-    """Logarithmic position scaling ``1 + alpha * log(max((pos + 1) / n_floor, 1))``."""
+    """Boost query vectors smoothly past context length `n_floor` via YaRN style log scaling."""
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -110,6 +97,7 @@ class LogScale(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
+        # Apply multiplier 1 + alpha * log(max((pos + 1) / n_floor, 1)) per token position.
         scale = 1.0 + self.log_scaling_alpha * torch.log(
             ((position_ids + 1).float() / self.log_scaling_n_floor).clamp(min=1.0)
         )
@@ -117,7 +105,7 @@ class LogScale(nn.Module):
 
 
 class LogScaledL2Clip(nn.Module):
-    """``ScaledL2Clip`` followed by ``LogScale``."""
+    """Composite normalization combining learned head scaling, L2 clipping, and log context scaling."""
 
     def __init__(self, config: Inkling2LoopConfig, num_heads: int, head_dim: int, threshold: float) -> None:
         super().__init__()
@@ -132,7 +120,12 @@ class LogScaledL2Clip(nn.Module):
 
 
 class RelativePositionBias(nn.Module):
-    """Hidden-state-conditioned relative position bias without RoPE."""
+    """Hidden state conditioned relative positional bias replacing rotary embeddings.
+
+    Each query position projects its normalized hidden state into a table of shape
+    `[B, H, Q, rel_extent]`, where column `d` stores the logit offset added when the
+    causal distance `q minus k` equals `d`.
+    """
 
     def __init__(self, config: Inkling2LoopConfig, num_heads: int, rel_extent: int, log_scaling: bool) -> None:
         super().__init__()
@@ -147,9 +140,10 @@ class RelativePositionBias(nn.Module):
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
     def forward_logits(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        """Compute unindexed `[B, H, Q, rel_extent]` logits consumed directly by fused attention."""
         rel_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         rel_states = self.norm(rel_states, position_ids)
-        return (rel_states @ self.proj).transpose(1, 2)  # (B, H, Q, rel_extent)
+        return (rel_states @ self.proj).transpose(1, 2)
 
     def forward(
         self,
@@ -157,6 +151,7 @@ class RelativePositionBias(nn.Module):
         relative_distance: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> torch.Tensor:
+        """Materialize `[B, H, Q, K]` additive bias when running pure PyTorch attention."""
         rel_logits = self.forward_logits(hidden_states, position_ids)
         gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
         position_bias = rel_logits.gather(-1, gather_index)
@@ -164,6 +159,7 @@ class RelativePositionBias(nn.Module):
 
 
 def apply_mask_to_padding_states(hidden_states: torch.Tensor, conv_mask: torch.Tensor | None) -> torch.Tensor:
+    """Zero out padded key positions prior to causal convolution so padding leaks nowhere forward."""
     if conv_mask is None:
         return hidden_states
     dtype = hidden_states.dtype
@@ -171,7 +167,7 @@ def apply_mask_to_padding_states(hidden_states: torch.Tensor, conv_mask: torch.T
 
 
 class ShortConvolution(nn.Module):
-    """Causal depthwise 1D convolution with residual scaling ``1 / sqrt(k + 1)``."""
+    """Causal depthwise 1D convolution with variance preserving residual scaling `1 / sqrt(K + 1)`."""
 
     def __init__(self, hidden_size: int, conv_kernel_size: int, use_hip_kernels: bool = True) -> None:
         super().__init__()
@@ -193,6 +189,7 @@ class ShortConvolution(nn.Module):
         dynamic_input: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Use custom HIP sequence tiled conv directly on (B, S, C) layout when active on GPU.
         if (
             self.use_hip_kernels
             and _HIP_OPS is not None
@@ -201,6 +198,7 @@ class ShortConvolution(nn.Module):
             and self.conv_kernel_size <= 8
         ):
             return _HIP_OPS.short_conv1d(hidden_states, self.conv1d.weight, conv_mask)
+
         input_dtype = hidden_states.dtype
         seq_len = hidden_states.shape[1]
         x = hidden_states.float()
@@ -219,7 +217,7 @@ class ShortConvolution(nn.Module):
 
 
 class DynamicShortConvolution(nn.Module):
-    """Input-conditioned causal short convolution used on full-attention K and V."""
+    """Input conditioned causal depthwise convolution applied to full attention K and V."""
 
     def __init__(
         self,
@@ -244,21 +242,26 @@ class DynamicShortConvolution(nn.Module):
         input_dtype = hidden_states.dtype
         batch_size, seq_len, channels = hidden_states.shape
         k = self.conv_kernel_size
+
+        # Predict per token, per head dynamic filter taps and combine with static channel taps.
         dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, k)
 
         x = hidden_states.float()
         residual = x
-        x = apply_mask_to_padding_states(x, conv_mask).transpose(1, 2)  # (B, C, S)
+        x = apply_mask_to_padding_states(x, conv_mask).transpose(1, 2)  # [B, C, S]
 
         weights = self.static_weight.float().T.view(self.num_heads, -1, k) + dynamic_weights.float().unsqueeze(-2)
         context = F.pad(x, (k - 1, 0))[..., -(seq_len + k - 1) :]
-        windows = context.unfold(-1, k, 1).flip(-1).transpose(1, 2)  # (B, S, C, k)
+        # Flip windows along kernel dimension so tap 0 multiplies the newest causal element.
+        windows = context.unfold(-1, k, 1).flip(-1).transpose(1, 2)  # [B, S, C, k]
         windows = windows.reshape(*weights.shape)
         conv_out = (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
         return ((conv_out + residual) * self.inv_scale).to(input_dtype)
 
 
 class QueryProjection(nn.Module):
+    """Project hidden states into normalized multihead queries `[B, H_q, S, D]`."""
+
     def __init__(self, config: Inkling2LoopConfig, num_heads: int, head_dim: int, log_scaling: bool) -> None:
         super().__init__()
         self.head_dim = head_dim
@@ -276,6 +279,8 @@ class QueryProjection(nn.Module):
 
 
 class KeyValueProjection(nn.Module):
+    """Project K or V with causal short convolution and type specific normalization."""
+
     def __init__(
         self,
         config: Inkling2LoopConfig,
@@ -299,6 +304,7 @@ class KeyValueProjection(nn.Module):
                 num_heads * head_dim, config.sconv_kernel_size, use_hip_kernels=config.use_hip_kernels
             ).to(dtype=torch.float32)
         )
+        # Keys receive L2 magnitude clipping while values use parameter free RMS normalization.
         self.norm = (
             L2Clip(config.qk_l2_clip_threshold)
             if is_key
@@ -317,6 +323,8 @@ class KeyValueProjection(nn.Module):
 
 
 class GatedOutputProjection(nn.Module):
+    """Modulate multihead attention outputs by `sigmoid(gate_proj(x))` before linear projection."""
+
     def __init__(self, config: Inkling2LoopConfig, num_heads: int, head_dim: int) -> None:
         super().__init__()
         self.gate_proj = nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
@@ -329,6 +337,7 @@ class GatedOutputProjection(nn.Module):
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """Broadcast GQA key/value heads `n_rep` times along the head axis to align with queries."""
     batch, num_kv_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
@@ -346,6 +355,12 @@ def sink_attention_forward(
     position_bias: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Reference PyTorch causal softmax attention with additive bias and virtual sink logits.
+
+    Appending `sinks` to the softmax denominator without adding a sink value row allows
+    attention heads to dump probability mass cleanly and guarantees nonnegative softmax
+    denominators even when every key is masked.
+    """
     key_states = repeat_kv(key, num_key_value_groups)
     value_states = repeat_kv(value, num_key_value_groups)
 
@@ -366,7 +381,7 @@ def sink_attention_forward(
 
 
 class Inkling2Attention(nn.Module):
-    """Hybrid sliding-window or full causal attention with sinks and conditioned relative bias."""
+    """Hybrid sliding window or full causal GQA attention with sinks and conditioned RelBias."""
 
     def __init__(self, config: Inkling2LoopConfig, layer_idx: int) -> None:
         super().__init__()
@@ -406,6 +421,7 @@ class Inkling2Attention(nn.Module):
         key_hidden_states: torch.Tensor | None = None,
         value_hidden_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Full attention layers pass separate Q/K/V depth streams; sliding layers share one stream.
         k_in = hidden_states if key_hidden_states is None else key_hidden_states
         v_in = hidden_states if value_hidden_states is None else value_hidden_states
         input_shape = hidden_states.shape[:-1]
@@ -414,6 +430,8 @@ class Inkling2Attention(nn.Module):
         key_states = self.k_proj(k_in, conv_mask=conv_mask)
         value_states = self.v_proj(v_in, conv_mask=conv_mask)
 
+        # Dispatch directly to custom CDNA3 MFMA FlashAttention when eligible on GPU.
+        # This avoids materializing [B, H, S, S] biases and eliminates gather/scatter backward atomics.
         if (
             self.config.use_hip_kernels
             and _HIP_OPS is not None
@@ -453,6 +471,8 @@ class Inkling2Attention(nn.Module):
 
 
 class Softcap(nn.Module):
+    """Smoothly bound magnitudes via `softcap * tanh(x / softcap)`."""
+
     def __init__(self, softcap: float) -> None:
         super().__init__()
         self.softcap = softcap
@@ -462,7 +482,7 @@ class Softcap(nn.Module):
 
 
 class SoftcappedSwiGLU(nn.Module):
-    """Softcapped SwiGLU activation computed in FP32."""
+    """SwiGLU activation with independent tanh softcaps on gate and up branches in FP32."""
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -471,6 +491,7 @@ class SoftcappedSwiGLU(nn.Module):
         self.use_hip_kernels = config.use_hip_kernels
 
     def forward_fused(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Accept concatenated `[..., 2 * I]` expert outputs without extra slice copies."""
         if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "softcapped_swiglu_fused"):
             return _HIP_OPS.softcapped_swiglu_fused(gate_up, self.gate_softcap_val, self.up_softcap_val)
         gate, up = gate_up.chunk(2, dim=-1)
@@ -488,7 +509,7 @@ class SoftcappedSwiGLU(nn.Module):
 
 
 class TopKRouter(nn.Module):
-    """Auxiliary-loss-free sigmoid top-k router executed in FP32."""
+    """Auxiliary loss free sigmoid top k router running in FP32."""
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -506,6 +527,7 @@ class TopKRouter(nn.Module):
         flat = hidden_states.float().reshape(-1, self.hidden_dim)
         logits = F.linear(flat, self.weight)
         scores = torch.sigmoid(logits)
+        # Correction bias perturbs top k selection only, leaving true affinity weights clean.
         indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
         weights = scores.gather(1, indices)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
@@ -513,7 +535,7 @@ class TopKRouter(nn.Module):
 
 
 class MoEExperts(nn.Module):
-    """Routed SwiGLU expert bank supporting reference and sorted token dispatch."""
+    """Expert FFN bank supporting `grouped_mm`, deterministic sorted, and reference execution."""
 
     def __init__(self, config: Inkling2LoopConfig, layer_idx: int = 0) -> None:
         super().__init__()
@@ -527,7 +549,7 @@ class MoEExperts(nn.Module):
         self.act_fn = SoftcappedSwiGLU(config)
 
     def _get_effective_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        # Hook point for QAT/STE fake-quant or native low-bit dequant wrappers.
+        """Override point for QAT STE fake quantization wrappers."""
         return self.gate_up_proj, self.down_proj
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
@@ -555,6 +577,7 @@ class MoEExperts(nn.Module):
         gate_up_w: torch.Tensor,
         down_w: torch.Tensor,
     ) -> torch.Tensor:
+        """Sort token dispatches by expert ID and execute a single batched `_grouped_mm` pair."""
         num_tokens, top_k = top_k_index.shape
         expert_ids = top_k_index.reshape(-1)
         expert_ids_g, perm = torch.sort(expert_ids)
@@ -566,7 +589,7 @@ class MoEExperts(nn.Module):
         )
         offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
-        # Ensure contiguous non-zero-stride grad_output reaches _grouped_mm backward on ROCm.
+        # Match tensor dtypes strictly before invoking _grouped_mm on ROCm.
         if selected_x.dtype != gate_up_w.dtype:
             selected_x = selected_x.to(gate_up_w.dtype)
         gate_up = torch._grouped_mm(selected_x, gate_up_w.transpose(-2, -1), offs=offsets)
@@ -575,6 +598,7 @@ class MoEExperts(nn.Module):
             act = act.to(down_w.dtype)
         down_out = torch._grouped_mm(act, down_w.transpose(-2, -1), offs=offsets)
 
+        # Scatter sorted expert outputs back to original token positions, then weight and sum.
         unsorted = torch.empty_like(down_out)
         unsorted.index_copy_(0, perm, down_out)
         weighted = unsorted.view(num_tokens, top_k, self.hidden_dim).float() * top_k_weights.float().unsqueeze(-1)
@@ -588,6 +612,7 @@ class MoEExperts(nn.Module):
         gate_up_w: torch.Tensor,
         down_w: torch.Tensor,
     ) -> torch.Tensor:
+        """Unbatched per expert loop matching upstream Hugging Face reference order."""
         final_hidden_states = torch.zeros_like(hidden_states, dtype=torch.float32)
         with torch.no_grad():
             expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
@@ -614,6 +639,7 @@ class MoEExperts(nn.Module):
         gate_up_w: torch.Tensor,
         down_w: torch.Tensor,
     ) -> torch.Tensor:
+        """CPU/GPU fallback sorting tokens stably by expert before linear slices."""
         num_tokens, top_k = top_k_index.shape
         flat_experts = top_k_index.reshape(-1)
         flat_weights = top_k_weights.reshape(-1)
@@ -626,7 +652,7 @@ class MoEExperts(nn.Module):
             token_indices = torch.div(perm, top_k, rounding_mode="floor")
 
         sorted_x = hidden_states.index_select(0, token_indices)
-        sorted_w = flat_weights.index_select(0, perm)
+        flat_weights.index_select(0, perm)
 
         outputs = []
         offset = 0
@@ -649,6 +675,8 @@ class MoEExperts(nn.Module):
 
 
 class SparseMoeBlock(nn.Module):
+    """Top k router coupled with expert dispatch and routing histogram capture."""
+
     def __init__(self, config: Inkling2LoopConfig, layer_idx: int) -> None:
         super().__init__()
         self.experts = MoEExperts(config, layer_idx=layer_idx)
@@ -673,6 +701,7 @@ def _attn_res_pytorch(
     query: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
+    """Reference FP32 depth attention over stacked block summaries and partial state."""
     stacked = torch.cat([block_states, partial_state.unsqueeze(-2)], dim=-2).float()
     normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
     hidden_size = normed.shape[-1]
@@ -683,7 +712,7 @@ def _attn_res_pytorch(
 
 
 class BlockAttentionResidual(nn.Module):
-    """Block Attention Residual (AttnRes) aggregating normalized depth states in FP32."""
+    """Depth wise Attention Residual aggregating completed block states in FP32."""
 
     def __init__(self, config: Inkling2LoopConfig, num_queries: int = 1) -> None:
         super().__init__()
@@ -704,7 +733,7 @@ class BlockAttentionResidual(nn.Module):
 
 
 class MessageAttentionResidual(nn.Module):
-    """Cross-pass Attention Residual retrieving (Q, K, V, MLP) messages from previous loop pass."""
+    """Cross pass Attention Residual querying `(Q, K, V, MLP)` messages from the prior loop pass."""
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -727,7 +756,11 @@ class MessageAttentionResidual(nn.Module):
 
 
 class MessageGate(nn.Module):
-    """Gated cross-pass injection: ``(1 - tanh(f)) * h + tanh(m) * message``."""
+    """Low rank gated mixing injecting a prior pass message into current hidden states.
+
+    Computes `(1 - tanh(forget)) * h + tanh(message_gain) * message` from RMS
+    normalized `[h, message]` features projected through a bottleneck of width `loop_gate_rank`.
+    """
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -739,15 +772,6 @@ class MessageGate(nn.Module):
         self.use_hip_kernels = config.use_hip_kernels
 
     def forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "fused_message_gate"):
-            return _HIP_OPS.fused_message_gate(
-                hidden_states,
-                message,
-                self.down_proj.weight,
-                self.forget_gate_proj.weight,
-                self.message_gate_proj.weight,
-                self.eps,
-            )
         h = hidden_states.float()
         m = message.float()
         gate_in = torch.cat([self.norm(h), self.norm(m)], dim=-1)
@@ -758,7 +782,7 @@ class MessageGate(nn.Module):
 
 
 class Inkling2DecoderLayer(nn.Module):
-    """Unified sliding/full + looped/non-looped Inkling-2-Mini decoder layer."""
+    """Unified sliding or full attention decoder layer with optional cross pass message gates."""
 
     def __init__(self, config: Inkling2LoopConfig, layer_idx: int, is_loop_layer: bool) -> None:
         super().__init__()
@@ -768,6 +792,7 @@ class Inkling2DecoderLayer(nn.Module):
         self.is_loop_layer = is_loop_layer
         self.is_block_boundary = (layer_idx % config.n_layers_per_attn_res_block) == 0
 
+        # Global layers use three separate AttnRes queries for Q, K, and V inputs.
         num_attn_queries = 1 if self.is_sliding else 3
         self.attention_input = BlockAttentionResidual(config, num_queries=num_attn_queries) if layer_idx > 0 else None
         self.mlp_input = BlockAttentionResidual(config, num_queries=1)
@@ -843,6 +868,8 @@ class Inkling2DecoderLayer(nn.Module):
         )
         hidden_states = self.post_attention_convolution(attn_out, conv_mask=conv_mask)
 
+        # At block boundaries, fold the incoming residual stream into block history
+        # and start a fresh partial accumulator for the next block of layers.
         residual = hidden_states = hidden_states.float()
         if self.is_block_boundary:
             block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
@@ -858,6 +885,8 @@ class Inkling2DecoderLayer(nn.Module):
 
 
 class NormedEmbedding(nn.Embedding):
+    """Token embedding table followed immediately by RMS normalization."""
+
     def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int | None, eps: float) -> None:
         super().__init__(num_embeddings, embedding_dim, padding_idx=padding_idx)
         self.embed_norm = RMSNorm(embedding_dim, eps=eps)
@@ -873,15 +902,16 @@ def build_masks_and_distances(
     sliding_window_size: int,
     attention_mask: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor | None]:
+    """Construct causal masks, sliding window masks, and relative distance matrices `[Q, K]`."""
     pos = torch.arange(seq_len, device=device)
-    rel_dist = pos[:, None] - pos[None, :]  # (Q, K)
+    rel_dist = pos[:, None] - pos[None, :]
     neg_inf = torch.finfo(dtype).min
 
     causal_ok = rel_dist >= 0
     sliding_ok = causal_ok & (rel_dist < sliding_window_size)
 
     if attention_mask is not None:
-        pad_ok = attention_mask.bool()[:, None, None, :]  # (B, 1, 1, K)
+        pad_ok = attention_mask.bool()[:, None, None, :]
         full_ok = causal_ok[None, None, :, :] & pad_ok
         sw_ok = sliding_ok[None, None, :, :] & pad_ok
         conv_mask = attention_mask.bool()
@@ -898,7 +928,7 @@ def build_masks_and_distances(
 
 
 class Inkling2LoopTextModel(nn.Module):
-    """Inkling-2-Mini looped-MoE text decoder without vision or Megatron dependencies."""
+    """Inkling-2-Mini looped MoE text decoder supporting pass and layer checkpointing."""
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -964,6 +994,7 @@ class Inkling2LoopTextModel(nn.Module):
         previous_block_states: torch.Tensor | None,
         previous_hidden_states: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one pass across the middle recurrent core, optionally reading prior pass messages."""
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
         for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
@@ -1000,6 +1031,7 @@ class Inkling2LoopTextModel(nn.Module):
         if position_ids is None:
             position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
 
+        # Skip allocating [Q, K] masks and relative distance matrices when fused HIP attention is eligible.
         use_fused_attn = (
             self.config.use_hip_kernels
             and _HIP_OPS is not None
@@ -1024,7 +1056,7 @@ class Inkling2LoopTextModel(nn.Module):
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
 
-        # Pre-loop layers
+        # Prefix layers before the recurrent core.
         for layer in self.layers[:loop_start]:
             new_hidden = self._run_layer(
                 layer,
@@ -1040,11 +1072,13 @@ class Inkling2LoopTextModel(nn.Module):
                 block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
             hidden_states = new_hidden
 
+        # Preserve prefix state cleanly so passes 1..N restart from the loop boundary
+        # while reading block history produced by the immediately preceding pass.
         pre_loop_hidden = hidden_states
         pre_loop_blocks = block_states
         num_pre_loop_blocks = pre_loop_blocks.shape[-2]
 
-        # Pass 0 over loop layers
+        # Loop pass 0 runs without cross pass messages.
         hidden_states, block_states = self._run_loop_pass(
             hidden_states,
             block_states,
@@ -1056,7 +1090,8 @@ class Inkling2LoopTextModel(nn.Module):
             None,
         )
 
-        # Passes 1 .. loop_num_passes - 1
+        # Subsequent passes can be wrapped in loop level activation checkpointing
+        # to trade modest recomputation for constant VRAM across loop depths.
         for _ in range(1, self.config.loop_num_passes):
             prev_blocks = block_states[..., num_pre_loop_blocks + 1 :, :]
             prev_hidden = hidden_states
@@ -1083,7 +1118,7 @@ class Inkling2LoopTextModel(nn.Module):
                     prev_hidden,
                 )
 
-        # Post-loop layers
+        # Suffix layers after the recurrent core.
         for layer in self.layers[loop_end:]:
             new_hidden = self._run_layer(
                 layer,
@@ -1104,7 +1139,7 @@ class Inkling2LoopTextModel(nn.Module):
 
 
 class Inkling2LoopForCausalLM(nn.Module):
-    """Causal LM head + softcapped logits wrapper around ``Inkling2LoopTextModel``."""
+    """Causal language model combining `Inkling2LoopTextModel` with softcapped LM head logits."""
 
     def __init__(self, config: Inkling2LoopConfig) -> None:
         super().__init__()
@@ -1163,7 +1198,7 @@ class Inkling2LoopForCausalLM(nn.Module):
 
     @torch.no_grad()
     def update_router_biases(self, gamma: float = 1e-3) -> None:
-        """Auxiliary-loss-free expert load balancing bias update (DeepSeek-V3 style)."""
+        """Apply auxiliary loss free MoE expert bias corrections from the latest routing counts."""
         for layer in self.model.layers:
             counts = layer.mlp.last_expert_counts
             if counts is None:
@@ -1173,7 +1208,7 @@ class Inkling2LoopForCausalLM(nn.Module):
             layer.mlp.gate.e_score_correction_bias.add_(delta)
 
     def collect_routing_stats(self) -> dict[str, float]:
-        """Compute router load balance metrics across all layers."""
+        """Compute average max load ratio and active expert fraction across layers."""
         loads = []
         active_fracs = []
         for layer in self.model.layers:
@@ -1192,6 +1227,7 @@ class Inkling2LoopForCausalLM(nn.Module):
         }
 
     def num_parameters(self, effective_looped: bool = False) -> int:
+        """Count physical parameters or expand loop weights by `loop_num_passes`."""
         if not effective_looped:
             return sum(p.numel() for p in self.parameters())
         total = sum(p.numel() for p in self.parameters())

@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Verify exact forward-pass logit parity against the official transformers reference."""
+"""Verify forward pass logit parity against the official Hugging Face transformers model."""
 
 from __future__ import annotations
 
@@ -25,7 +11,7 @@ from inkling2_rocm.checkpoint import load_inkling2_checkpoint
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Check official Inkling-2-Mini forward logit parity")
     parser.add_argument("--repo", default="thinkingmachines/Inkling-2-Mini")
     parser.add_argument("--use-hip", action="store_true", help="Enable custom HIP kernels if available")
     args = parser.parse_args()
@@ -33,6 +19,7 @@ def main() -> None:
     from transformers import AutoTokenizer, Inkling2LoopForCausalLM as HFModel
 
     tokenizer = AutoTokenizer.from_pretrained(args.repo)
+    # Include both plain prose and indented Python source with varying sequence lengths so padding masks are exercised.
     prompts = [
         "The AMD Instinct MI300X GPU uses CDNA 3 architecture with",
         "def fibonacci(n):\n    if n <= 1:\n        return n\n",
@@ -81,10 +68,12 @@ def main() -> None:
             from inkling2_rocm.model import set_hip_ops
 
             hip_ops_bundle = _m._HIP_OPS
-            # 1) Pure-PyTorch BF16 reference vs HF Eager
+            # 1) Compare pure PyTorch BF16 reference against official HF Eager mode.
             set_hip_ops(None)
             our_ref = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
-            # 2) PyTorch FP32-attention oracle (matching Tensor Core FP32 accumulation in MFMA)
+
+            # 2) Build a PyTorch FP32 attention oracle because CDNA3 MFMA instructions accumulate
+            #    attention probabilities in FP32 without intermediate BF16 score truncation.
             orig_sink = _m.sink_attention_forward
 
             def _fp32_sink(q, k, v, ng, sc, attention_mask=None, position_bias=None, sinks=None):
@@ -98,7 +87,7 @@ def main() -> None:
             our_fp32_oracle = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
             _m.sink_attention_forward = orig_sink
 
-            # 3) Custom gfx942 HIP kernels + grouped_mm
+            # 3) Measure full custom gfx942 HIP kernels plus batched grouped_mm dispatch.
             set_hip_ops(hip_ops_bundle)
             our_gmm = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
         else:
@@ -110,10 +99,10 @@ def main() -> None:
         ("Eager Reference vs HF Eager", our_ref[valid_mask], ref_logits_eager[valid_mask], 0.25, 0.9999),
     ]
     if args.use_hip:
-        pairs.append(("HIP Kernels + Grouped-MM vs PyTorch FP32-Attn Oracle", our_gmm[valid_mask], our_fp32_oracle[valid_mask], 2.0, 0.997))
-        pairs.append(("HIP Kernels + Grouped-MM vs HF Auto/BF16 (top1 agreement)", our_gmm[valid_mask], ref_logits_auto[valid_mask], 8.0, 0.96))
+        pairs.append(("HIP Kernels + Grouped MM vs PyTorch FP32 Attn Oracle", our_gmm[valid_mask], our_fp32_oracle[valid_mask], 2.0, 0.997))
+        pairs.append(("HIP Kernels + Grouped MM vs HF Auto BF16 (top 1 agreement)", our_gmm[valid_mask], ref_logits_auto[valid_mask], 8.0, 0.96))
     else:
-        pairs.append(("Grouped-MM vs HF Auto/Grouped-MM", our_gmm[valid_mask], ref_logits_auto[valid_mask], 0.25, 0.9999))
+        pairs.append(("Grouped MM vs HF Auto Grouped MM", our_gmm[valid_mask], ref_logits_auto[valid_mask], 0.25, 0.9999))
 
     for label, ours, refs, max_tol, cos_tol in pairs:
         diff = (ours - refs).abs()
@@ -130,7 +119,7 @@ def main() -> None:
         )
         assert max_diff < max_tol and cos > cos_tol and top1_match == 1.0, f"{label} parity failed!"
 
-    print("\nPASS: Official Inkling-2-Mini forward-pass logit parity verified!")
+    print("\nPASS: Official Inkling-2-Mini forward logit parity verified!")
 
 
 if __name__ == "__main__":

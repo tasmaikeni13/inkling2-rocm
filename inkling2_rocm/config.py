@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Configurable architecture specification for Inkling-2-Mini looped-MoE models."""
+"""Configuration schema and scale presets for Inkling-2-Mini looped MoE models."""
 
 from __future__ import annotations
 
@@ -25,47 +11,54 @@ from typing import Any
 
 @dataclass
 class Inkling2LoopConfig:
-    """Configuration for the Inkling-2-Mini looped-MoE text decoder.
+    """Architecture and training configuration for the Inkling-2-Mini text decoder.
 
-    Defaults match the authoritative ``thinkingmachines/Inkling-2-Mini`` text decoder.
-    All structural dimensions (depth, loop bounds/passes, experts, widths, block size)
-    can be scaled cleanly for single-GPU MI300X proxy pretraining or ablations.
+    The default values match the released `thinkingmachines/Inkling-2-Mini`
+    text decoder checkpoint (24 physical layers expanded to 48 effective layers
+    through a 3 pass recurrent core). All structural dimensions can also be
+    scaled down through `get_preset_config` for proxy pretraining or ablations
+    on a single AMD Instinct MI300X GPU.
     """
 
+    # Tokenizer embeddings and decoder width
     vocab_size: int = 201024
     unpadded_vocab_size: int = 200058
     hidden_size: int = 2304
     num_hidden_layers: int = 24
 
-    # Global (full) attention
+    # Global causal attention dimensions (Grouped Query Attention 3:1)
     num_attention_heads: int = 24
     num_key_value_heads: int = 8
     head_dim: int = 128
 
-    # Local (sliding-window) attention
+    # Local sliding window attention dimensions
     swa_num_attention_heads: int = 24
     swa_num_key_value_heads: int = 8
     swa_head_dim: int = 128
     sliding_window_size: int = 1024
 
-    # Conditioned relative position bias & log scaling
+    # Conditioned relative position bias, context log scaling, and L2 clipping
+    # Instead of RoPE, each token predicts a small conditioned bias vector per head
+    # indexed by causal relative distance d = q minus k.
     d_rel: int = 16
     rel_extent: int = 1024
     log_scaling_n_floor: int = 8192
     log_scaling_alpha: float = 0.1
-    qk_l2_clip_threshold: float = 16.0 * math.sqrt(2.0)  # 22.627416997969522
+    qk_l2_clip_threshold: float = 16.0 * math.sqrt(2.0)  # ~22.627417
     rel_l2_clip_threshold: float = 8.0
 
-    # Short causal convolutions & normalizations
+    # Short causal depthwise convolution window and RMSNorm epsilon
     sconv_kernel_size: int = 4
     rms_norm_eps: float = 1e-6
 
-    # Layer schedule & Attention Residuals (AttnRes)
+    # Attention Residual block boundaries and hybrid layer schedule
+    # Every `n_layers_per_attn_res_block` layers closes a summary block, and the
+    # final layer of each block uses global causal attention (`hybrid`).
     n_layers_per_attn_res_block: int = 6
     local_layer_ids: list[int] | None = None
     layer_types: list[str] | None = None
 
-    # Sparse Mixture-of-Experts
+    # Sparse Mixture of Experts dimensions and auxiliary loss free routing scale
     n_routed_experts: int = 128
     num_experts_per_tok: int = 8
     moe_intermediate_size: int = 1152
@@ -75,20 +68,22 @@ class Inkling2LoopConfig:
     scoring_func: str = "sigmoid"
     use_gate_bias: bool = True
 
-    # Looped middle core
+    # Looped core boundaries, pass count, and cross pass message rank
+    # Physical layers [loop_layer_index_start, loop_layer_index_end) run
+    # `loop_num_passes` times, receiving gated depth attended messages from prior passes.
     loop_layer_index_start: int = 6
     loop_layer_index_end: int = 18
     loop_num_passes: int = 3
     loop_gate_rank: int = 64
 
-    # Output & init
+    # Softcapped LM head, context window upper bound, and special tokens
     final_logit_softcapping: float = 30.0
     max_position_embeddings: int = 1048576
     eos_token_id: int = 200006
     pad_token_id: int | None = None
     initializer_range: float = 0.02
 
-    # Training / execution controls
+    # Runtime execution controls for MI300X training and QAT emulation
     use_hip_kernels: bool = True
     loop_checkpointing: bool = False
     layer_checkpointing: bool = False
@@ -98,6 +93,8 @@ class Inkling2LoopConfig:
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
+        # Derive layer attention types (sliding local vs global full) when omitted,
+        # aligning global layers with Attention Residual block boundaries by default.
         if self.layer_types is None:
             if self.local_layer_ids is not None:
                 local_set = set(self.local_layer_ids)
@@ -118,6 +115,7 @@ class Inkling2LoopConfig:
         self.validate()
 
     def validate(self) -> None:
+        """Check structural invariants before constructing layers."""
         if len(self.layer_types) != self.num_hidden_layers:
             raise ValueError(
                 f"len(layer_types)={len(self.layer_types)} != num_hidden_layers={self.num_hidden_layers}"
@@ -141,6 +139,8 @@ class Inkling2LoopConfig:
         if self.loop_layer_index_end <= self.loop_layer_index_start:
             raise ValueError("loop_layer_index_end must be > loop_layer_index_start")
         if self.loop_num_passes > 1:
+            # Looped passes exchange messages across Attention Residual block boundaries,
+            # so both loop bounds must land cleanly on multiples of block size.
             if self.loop_layer_index_start <= 0:
                 raise ValueError("loop_layer_index_start must be > 0 when loop_num_passes > 1")
             if self.loop_layer_index_start % self.n_layers_per_attn_res_block != 0:
@@ -156,17 +156,21 @@ class Inkling2LoopConfig:
 
     @property
     def num_loop_layers(self) -> int:
+        """Number of physical layers inside the recurrent core."""
         return self.loop_layer_index_end - self.loop_layer_index_start
 
     @property
     def total_effective_layers(self) -> int:
+        """Total decoder blocks executed per token across prefix, passes, and suffix."""
         return self.num_hidden_layers + (self.loop_num_passes - 1) * self.num_loop_layers
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize config fields into a plain dictionary."""
         return asdict(self)
 
     @classmethod
     def from_hf_config(cls, path_or_dict: str | Path | dict[str, Any], **overrides: Any) -> "Inkling2LoopConfig":
+        """Parse an official Hugging Face `config.json` file or raw dictionary."""
         if isinstance(path_or_dict, (str, Path)):
             p = Path(path_or_dict)
             if p.is_dir():
@@ -176,6 +180,7 @@ class Inkling2LoopConfig:
         else:
             raw = dict(path_or_dict)
 
+        # Multimodal checkpoints nest language hyperparameters under `text_config`.
         tc = raw.get("text_config", raw)
         loop_cfg = tc.get("loop_config", {})
         kwargs: dict[str, Any] = {
@@ -223,7 +228,7 @@ class Inkling2LoopConfig:
 
 
 def get_preset_config(name: str, **overrides: Any) -> Inkling2LoopConfig:
-    """Return a named configuration preset with optional overrides."""
+    """Return a named configuration preset with optional field overrides."""
     presets: dict[str, dict[str, Any]] = {
         "inkling2_mini": {},
         "proxy_tiny": {

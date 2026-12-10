@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Single-MI300X LoRA fine-tuning smoke test on real 26.4B Inkling-2-Mini weights."""
+"""Fine tune the real 26.4B Inkling-2-Mini model with LoRA on a single MI300X GPU."""
 
 from __future__ import annotations
 
@@ -32,12 +18,13 @@ from inkling2_rocm.train import cosine_lr_factor, generate_greedy
 SFT_EXAMPLES = [
     ("Question: What is the GPU target architecture of AMD Instinct MI300X?\nAnswer:", " AMD Instinct MI300X uses the CDNA 3 architecture with target ISA gfx942, 192 GB HBM3 memory, and 5.3 TB/s peak memory bandwidth."),
     ("Question: How does Inkling-2-Mini structure its looped core?\nAnswer:", " Inkling-2-Mini runs 24 physical decoder layers while looping core layers 6 through 17 across 3 passes, creating 48 effective layers per token."),
-    ("Question: What mixed low-bit formats store Inkling-2-Mini MoE experts?\nAnswer:", " Layers 0 to 19 store MoE expert weights in NVFP4 with E2M1 nibbles and FP8 block scales, while layers 20 to 23 use MXFP8 with UE8M0 scales."),
-    ("Question: Why replace RoPE with Conditioned RelBias and Attention Sinks?\nAnswer:", " Hidden-state-conditioned relative bias and per-token sink logits eliminate explicit RoPE caches while allowing arbitrary sink absorption in attention."),
+    ("Question: What mixed low bit formats store Inkling-2-Mini MoE experts?\nAnswer:", " Layers 0 to 19 store MoE expert weights in NVFP4 with E2M1 nibbles and FP8 block scales, while layers 20 to 23 use MXFP8 with UE8M0 scales."),
+    ("Question: Why replace RoPE with Conditioned RelBias and Attention Sinks?\nAnswer:", " Hidden state conditioned relative bias and per token sink logits eliminate explicit RoPE caches while allowing arbitrary sink absorption in attention."),
 ]
 
 
 def _build_sft_batch(tokenizer, seq_len: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tokenize prompt answer pairs, masking prompt tokens with ignore index -100."""
     eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos_id
     input_rows = []
@@ -57,7 +44,7 @@ def _build_sft_batch(tokenizer, seq_len: int = 128) -> tuple[torch.Tensor, torch
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="LoRA SFT smoke test on 26.4B Inkling-2-Mini on single MI300X")
+    p = argparse.ArgumentParser(description="LoRA SFT on 26.4B Inkling-2-Mini on a single MI300X GPU")
     p.add_argument("--repo", default="thinkingmachines/Inkling-2-Mini")
     p.add_argument("--rank", type=int, default=16)
     p.add_argument("--alpha", type=float, default=32.0)
@@ -85,6 +72,7 @@ def main() -> None:
         use_hip_kernels=args.hip,
         moe_dispatch_mode="grouped_mm",
     )
+    # Enable activation checkpointing across passes and decoder layers so backward stays well under 60 GB.
     model.config.loop_checkpointing = True
     model.config.layer_checkpointing = True
     load_s = time.perf_counter() - t_load
@@ -97,7 +85,7 @@ def main() -> None:
     )
 
     test_prompts = [p for p, _ in SFT_EXAMPLES[:2]]
-    print("\n--- Generations BEFORE Fine-Tuning ---")
+    print("\n=== Generations PRIOR to Fine Tuning ===")
     before_gens = {}
     for pr in test_prompts:
         gen = generate_greedy(model, tokenizer, pr, max_new_tokens=36)
@@ -143,7 +131,7 @@ def main() -> None:
     mean_tok_s = input_ids.numel() / (sum(step_times[1:]) / max(1, len(step_times[1:])))
     merge_lora(model)
 
-    print("\n--- Generations AFTER Fine-Tuning (Merged LoRA) ---")
+    print("\n=== Generations AFTER Fine Tuning (Merged LoRA) ===")
     after_gens = {}
     for pr in test_prompts:
         gen = generate_greedy(model, tokenizer, pr, max_new_tokens=36)
@@ -151,7 +139,7 @@ def main() -> None:
         print(f"Prompt: {pr!r}\n  Output: {gen!r}")
 
     print(
-        f"\n[Summary] Loss: {losses[0]:.4f} -> {losses[-1]:.4f} | Mean Throughput: {mean_tok_s:.0f} tok/s | Peak VRAM: {peak_vram_gb:.2f} GB"
+        f"\n[Summary] Loss: {losses[0]:.4f} to {losses[-1]:.4f} | Mean Throughput: {mean_tok_s:.0f} tok/s | Peak VRAM: {peak_vram_gb:.2f} GB"
     )
     if args.out_json:
         out_p = Path(args.out_json)
@@ -177,7 +165,7 @@ def main() -> None:
                 indent=2,
             )
         )
-        print(f"Saved fine-tuning summary to {out_p}")
+        print(f"Saved fine tuning summary to {out_p}")
 
 
 if __name__ == "__main__":

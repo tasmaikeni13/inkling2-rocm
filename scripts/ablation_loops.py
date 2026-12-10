@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Looped-depth ablation (loop_num_passes=1..4) and loop-aware checkpointing study."""
+"""Measure memory and convergence across recurrent loop pass counts on MI300X."""
 
 from __future__ import annotations
 
@@ -41,6 +27,7 @@ def bench_loop_config(
     use_hip: bool,
     iters: int = 5,
 ) -> dict:
+    """Time AdamW training steps and capture peak VRAM for one pass count and checkpoint setting."""
     cfg = get_preset_config(
         preset,
         loop_num_passes=loop_passes,
@@ -101,6 +88,7 @@ def eval_loop_convergence(
     cached_batches: list[torch.Tensor],
     use_hip: bool,
 ) -> dict:
+    """Train across cached FineWeb token chunks so every loop pass depth sees identical batches."""
     cfg = get_preset_config(preset, loop_num_passes=loop_passes, use_hip_kernels=use_hip)
     torch.manual_seed(42)
     with torch.device("cuda:0"):
@@ -127,11 +115,16 @@ def eval_loop_convergence(
     del model, opt
     gc.collect()
     torch.cuda.empty_cache()
-    return {"loop_passes": loop_passes, "effective_layers": cfg.total_effective_layers, "final_loss": round(final_loss, 4), "losses": [round(v, 4) for v in losses]}
+    return {
+        "loop_passes": loop_passes,
+        "effective_layers": cfg.total_effective_layers,
+        "final_loss": round(final_loss, 4),
+        "losses": [round(v, 4) for v in losses],
+    }
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Looped-depth and loop-aware checkpointing ablation")
+    p = argparse.ArgumentParser(description="Looped depth and checkpointing ablation")
     p.add_argument("--preset", default="proxy_medium")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--seq-len", type=int, default=1024)
@@ -144,7 +137,7 @@ def main() -> None:
     if args.hip:
         enable_hip_kernels()
 
-    print(f"=== Loop-Depth & Checkpointing Scaling ({args.preset}, B={args.batch_size}, S={args.seq_len}, hip={args.hip}) ===")
+    print(f"=== Loop Depth and Checkpointing Scaling ({args.preset}, B={args.batch_size}, S={args.seq_len}, hip={args.hip}) ===")
     scaling_rows = []
     for passes in [1, 2, 3, 4]:
         for l_ckpt in [False, True]:
@@ -155,22 +148,23 @@ def main() -> None:
                 f"loop_ckpt={str(l_ckpt):<5s} | step={row['step_ms']:7.2f} ms | {row['tok_per_s']:7.1f} tok/s | VRAM={row['peak_vram_gb']:6.2f} GB"
             )
 
-    # Same-data convergence across loop_num_passes=1,2,3 on FineWeb-Edu
-    print(f"\n=== Same-Data FineWeb-Edu Convergence by Loop Passes ({args.conv_preset}, {args.conv_steps} steps) ===")
+    print(f"\n=== Same Data FineWeb Edu Convergence by Loop Passes ({args.conv_preset}, {args.conv_steps} steps) ===")
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Mini")
     conv_cfg = get_preset_config(args.conv_preset)
     it = stream_packed_batches("HuggingFaceFW/fineweb-edu", "sample-10BT", tok, batch_size=8, seq_len=512, max_vocab_id=conv_cfg.unpadded_vocab_size)
     cached_batches = [next(it) for _ in range(args.conv_steps)]
+    # Close the streaming generator eagerly so PyArrow background workers tear down before process exit.
     it.close()
     del it
     gc.collect()
+
     conv_rows = []
     for passes in [1, 2, 3]:
         cr = eval_loop_convergence(args.conv_preset, passes, cached_batches, args.hip)
         conv_rows.append(cr)
-        print(f"  passes={passes} (eff={cr['effective_layers']:2d}L) -> final_loss={cr['final_loss']:.4f}")
+        print(f"  passes={passes} (eff={cr['effective_layers']:2d}L) | final_loss={cr['final_loss']:.4f}")
 
     if args.out_json:
         out_p = Path(args.out_json)

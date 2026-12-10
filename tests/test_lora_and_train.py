@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Unit tests for LoRA injection/merging and training helper metrics."""
+"""Unit tests for LoRA adapter injection, weight merging, and training utilities."""
 
 from __future__ import annotations
 
@@ -26,6 +12,7 @@ from inkling2_rocm.train import compute_moe_metrics, cosine_lr_factor, update_mo
 
 
 def test_lora_apply_step_and_merge_parity():
+    """Confirm LoRA updates change outputs after training and fold losslessly into base weights."""
     torch.manual_seed(11)
     cfg = get_preset_config("proxy_tiny", use_hip_kernels=False)
     model = Inkling2LoopForCausalLM(cfg)
@@ -33,13 +20,12 @@ def test_lora_apply_step_and_merge_parity():
     assert summary.adapted_layers > 0
     assert 0.0 < summary.trainable_pct < 20.0
 
-    # Zero-init B means initial logits match base model identically
+    # Zero initialized B leaves base logits unchanged immediately after adapter attachment.
     x = torch.randint(0, cfg.unpadded_vocab_size, (2, 16))
     model.eval()
     with torch.no_grad():
         logits_before = model(x)["logits"]
 
-    # Run 2 training steps on LoRA adapters only
     model.train()
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
     for _ in range(2):
@@ -65,7 +51,7 @@ def test_lora_apply_step_and_merge_parity():
     assert torch.allclose(layer_adapted, layer_merged, atol=1e-5, rtol=1e-5)
     assert torch.allclose(logits_adapted, logits_merged, atol=1e-4, rtol=1e-4)
 
-    # Also verify BF16 single-layer LoRA merge works cleanly with cast_model_mixed_precision
+    # Also verify BF16 LoRA merge parity when the model runs in mixed precision.
     m_bf = Inkling2LoopForCausalLM(cfg)
     cast_model_mixed_precision(m_bf, torch.bfloat16)
     apply_lora(m_bf, rank=4, alpha=8.0)
@@ -80,6 +66,7 @@ def test_lora_apply_step_and_merge_parity():
 
 
 def test_moe_load_balance_and_lr_schedule():
+    """Confirm auxiliary loss free router bias shifts and cosine LR schedule bounds."""
     cfg = get_preset_config("proxy_tiny", use_hip_kernels=False)
     model = Inkling2LoopForCausalLM(cfg)
     x = torch.randint(0, cfg.unpadded_vocab_size, (2, 24))

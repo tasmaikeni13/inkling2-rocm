@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Microbenchmark suite comparing gfx942 HIP kernels vs Eager PyTorch & torch.compile."""
+"""Microbenchmark custom gfx942 HIP kernels against Eager PyTorch and torch.compile."""
 
 from __future__ import annotations
 
@@ -26,7 +12,12 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
-from inkling2_rocm.checkpoint import dequantize_nvfp4_experts, mxfp8_fake_quant_ste, nvfp4_fake_quant_ste, quantize_to_nvfp4
+from inkling2_rocm.checkpoint import (
+    dequantize_nvfp4_experts,
+    mxfp8_fake_quant_ste,
+    nvfp4_fake_quant_ste,
+    quantize_to_nvfp4,
+)
 from inkling2_rocm.model import build_masks_and_distances, sink_attention_forward
 from inkling2_rocm.kernels import (
     block_attn_res as hip_block_attn_res,
@@ -39,10 +30,11 @@ from inkling2_rocm.kernels import (
 )
 from inkling2_rocm.kernels.build import load_hip_extension
 
-MI300X_PEAK_BW_GBS = 5300.0  # 5.3 TB/s HBM3 peak bandwidth
+MI300X_PEAK_BW_GBS = 5300.0  # Nominal MI300X HBM3 memory bandwidth ceiling (5.3 TB/s)
 
 
 def _time_cuda_fn(fn: Callable[[], None], warmup: int = 25, iters: int = 80) -> float:
+    """Measure median elapsed device time in milliseconds using HIP/CUDA events."""
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
@@ -59,6 +51,7 @@ def _time_cuda_fn(fn: Callable[[], None], warmup: int = 25, iters: int = 80) -> 
 
 
 def _format_row(name: str, shape: str, eager_ms: float, compile_ms: float, hip_ms: float, total_bytes: int) -> dict:
+    """Format one comparison row and compute effective algorithmic HBM bandwidth utilization."""
     bw_gbs = (total_bytes / 1e9) / (hip_ms / 1e3)
     pct_peak = 100.0 * bw_gbs / MI300X_PEAK_BW_GBS
     sp_eager = eager_ms / hip_ms
@@ -83,6 +76,7 @@ def _format_row(name: str, shape: str, eager_ms: float, compile_ms: float, hip_m
 
 
 def bench_softcapped_swiglu() -> dict:
+    """Benchmark forward plus backward SoftcappedSwiGLU at MI300X MoE token shapes."""
     rows, inter = 8192, 1152
     gu = (torch.randn(rows, 2 * inter, device="cuda", dtype=torch.bfloat16) * 1.5).requires_grad_(True)
     go = torch.randn(rows, inter, device="cuda", dtype=torch.bfloat16)
@@ -112,12 +106,13 @@ def bench_softcapped_swiglu() -> dict:
     e_ms = _time_cuda_fn(run_eager)
     c_ms = _time_cuda_fn(run_compile)
     h_ms = _time_cuda_fn(run_hip)
-    # Fwd reads gu (2*I*2B) + writes out (I*2B); Bwd reads gu (2*I*2B) + go (I*2B) + writes d_gu (2*I*2B) = 10 * rows * I * 2 bytes
+    # Minimal HBM traffic across fwd+bwd touches gu (2*I), out (I), go (I), and d_gu (2*I) with cached read of gu (2*I).
     total_bytes = rows * inter * 2 * 8
     return _format_row("SoftcappedSwiGLU (Fwd+Bwd)", f"{rows}x{inter}", e_ms, c_ms, h_ms, total_bytes)
 
 
 def bench_block_attn_res(B: int = 4, S: int = 1024, M: int = 4, Q: int = 1, D: int = 2304) -> dict:
+    """Benchmark forward plus backward BlockAttnRes (Q=1) and MsgAttnRes (Q>1)."""
     bs = (torch.randn(B, S, M, D, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
     pt = (torch.randn(B, S, D, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
     q = (torch.randn(Q, D, device="cuda", dtype=torch.float32) * 0.25).requires_grad_(True)
@@ -142,7 +137,6 @@ def bench_block_attn_res(B: int = 4, S: int = 1024, M: int = 4, Q: int = 1, D: i
     e_ms = _time_cuda_fn(lambda: run(ref_fn))
     c_ms = _time_cuda_fn(lambda: run(comp_fn))
     h_ms = _time_cuda_fn(lambda: run(hip_block_attn_res))
-    # Minimal HBM traffic: fwd reads bs(M*D*2) + pt(D*2), writes out(Q*D*4); bwd reads same + go(Q*D*4), writes d_bs(M*D*2) + d_pt(D*2)
     n_tok = B * S
     total_bytes = n_tok * D * (4 * (M + 1) * 2 + 2 * Q * 4)
     label = "BlockAttnRes (Fwd+Bwd)" if Q == 1 else f"MsgAttnRes Q={Q} (Fwd+Bwd)"
@@ -150,6 +144,7 @@ def bench_block_attn_res(B: int = 4, S: int = 1024, M: int = 4, Q: int = 1, D: i
 
 
 def bench_short_conv1d(B: int = 4, S: int = 1024, C: int = 1024, K: int = 3) -> dict:
+    """Benchmark causal ShortConv1D forward plus backward against channel transposed PyTorch Conv1d."""
     x = (torch.randn(B, S, C, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
     w = (torch.randn(C, 1, K, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
     mask = torch.ones(B, S, device="cuda", dtype=torch.bool)
@@ -181,12 +176,12 @@ def bench_short_conv1d(B: int = 4, S: int = 1024, C: int = 1024, K: int = 3) -> 
     e_ms = _time_cuda_fn(lambda: run_ref(ref_fn))
     c_ms = _time_cuda_fn(lambda: run_ref(comp_fn))
     h_ms = _time_cuda_fn(run_hip)
-    # Fwd: read x + write out = 2 * B*S*C*2B; Bwd: read go + x + write dx = 3 * B*S*C*2B -> 5 * B*S*C*2B
     total_bytes = B * S * C * 2 * 5
     return _format_row("ShortConv1D (Fwd+Bwd)", f"{B}x{S}x{C} K={K}", e_ms, c_ms, h_ms, total_bytes)
 
 
 def bench_nvfp4_dequant() -> dict:
+    """Benchmark full layer (128 experts) NVFP4 to BF16 weight unpacking."""
     E, R, C = 128, 2304, 1152
     w_src = torch.randn(E, R, C, device="cuda", dtype=torch.bfloat16) * 0.2
     with torch.no_grad():
@@ -202,12 +197,12 @@ def bench_nvfp4_dequant() -> dict:
     e_ms = _time_cuda_fn(lambda: ref_fn(wu8, sfp8, amax, denom), warmup=10, iters=30)
     c_ms = _time_cuda_fn(lambda: comp_fn(wu8, sfp8, amax, denom), warmup=10, iters=30)
     h_ms = _time_cuda_fn(lambda: hip_nvfp4_dequant(wu8, sfp8, amax, denom), warmup=10, iters=30)
-    # Bytes: read wu8 (0.5B/elem) + sfp8 (1/16 B/elem) + write bf16 out (2B/elem)
     total_bytes = wu8.numel() + sfp8.numel() + (E * R * C * 2)
     return _format_row("NVFP4 Dequant (Fwd)", f"{E}x{R}x{C}", e_ms, c_ms, h_ms, total_bytes)
 
 
 def bench_nvfp4_ste() -> dict:
+    """Benchmark NVFP4 QAT STE fake quantization at full 128 expert MoE layer size."""
     E, R, C = 128, 2304, 1152
     w = torch.randn(E, R, C, device="cuda", dtype=torch.bfloat16) * 0.2
 
@@ -217,15 +212,15 @@ def bench_nvfp4_ste() -> dict:
         try:
             c_ms = _time_cuda_fn(lambda: comp_fn(w), warmup=5, iters=15)
         except Exception as exc:
-            print(f"[NVFP4 STE] torch.compile failed ({type(exc).__name__}); falling back to Eager baseline for comparison.")
+            print(f"[NVFP4 STE] torch.compile failed ({type(exc).__name__}); recording NaN.")
             c_ms = float("nan")
         h_ms = _time_cuda_fn(lambda: hip_nvfp4_ste(w), warmup=10, iters=30)
-    # Minimal HBM traffic: pass1 reads w (2B) + pass2 reads w (2B) + writes out (2B) = 6B/elem
     total_bytes = w.numel() * 2 * 3
     return _format_row("NVFP4 STE FakeQuant (Fwd)", f"{E}x{R}x{C}", e_ms, c_ms, h_ms, total_bytes)
 
 
 def bench_mxfp8_ste() -> dict:
+    """Benchmark MXFP8 QAT STE fake quantization at full 128 expert MoE layer size."""
     E, R, C = 128, 2304, 1152
     w = torch.randn(E, R, C, device="cuda", dtype=torch.bfloat16) * 0.2
 
@@ -235,10 +230,9 @@ def bench_mxfp8_ste() -> dict:
         try:
             c_ms = _time_cuda_fn(lambda: comp_fn(w), warmup=8, iters=25)
         except Exception as exc:
-            print(f"[MXFP8 STE] torch.compile failed ({type(exc).__name__}); falling back to Eager baseline for comparison.")
+            print(f"[MXFP8 STE] torch.compile failed ({type(exc).__name__}); recording NaN.")
             c_ms = float("nan")
         h_ms = _time_cuda_fn(lambda: hip_mxfp8_ste(w), warmup=10, iters=30)
-    # Single pass reads w (2B) + writes out (2B) = 4B/elem
     total_bytes = w.numel() * 2 * 2
     return _format_row("MXFP8 STE FakeQuant (Fwd)", f"{E}x{R}x{C}", e_ms, c_ms, h_ms, total_bytes)
 
@@ -246,6 +240,7 @@ def bench_mxfp8_ste() -> dict:
 def bench_sink_relbias_attn(
     B: int = 4, H_q: int = 24, H_kv: int = 8, S: int = 1024, D: int = 128, window: int | None = 1024, rel_ext: int = 1024
 ) -> dict:
+    """Benchmark fused CDNA3 MFMA attention (fwd+bwd) against reference gather+softmax attention."""
     q = (torch.randn(B, H_q, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
     k = (torch.randn(B, H_kv, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
     v = (torch.randn(B, H_kv, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
@@ -292,26 +287,23 @@ def bench_sink_relbias_attn(
     c_ms = _time_cuda_fn(lambda: run_ref(comp_fn), warmup=10, iters=30)
     h_ms = _time_cuda_fn(run_hip, warmup=10, iters=30)
 
-    # Effective HBM minimal bytes for Fwd+Bwd (Q, K, V, O, dO, dQ, dK, dV + rel + d_rel) vs Eager S^2 materialization!
-    qkv_bytes = B * (H_q + 2 * H_kv) * S * D * 2
     rel_bytes = B * H_q * S * min(S, rel_ext) * 2
-    # Read QKV + rel + dO + O + write O + dQKV + d_rel
     total_bytes = 3 * (B * H_q * S * D * 2) + 2 * (2 * B * H_kv * S * D * 2) + 2 * (B * H_q * S * D * 2) + 2 * rel_bytes
     label = f"SinkRelBiasAttn ({'SWA' if window else 'Full'})"
     row = _format_row(label, f"{B}x{H_q}:{H_kv}x{S}x{D}", e_ms, c_ms, h_ms, total_bytes)
-    # Also compute causal attention FLOPs (fwd=2*B*Hq*S^2*D for full / window, bwd=2.5x fwd = 7*B*Hq*window_eff*D)
+
+    # Count causal or sliding window attention pairs and exact fwd+bwd MFMA FLOPs (4 fwd + 10 bwd = 14 * pairs * D).
     s_eff = min(S, window) if window is not None else S
-    attn_pairs = B * H_q * (S * s_eff - s_eff * (s_eff - 1) / 2.0) if s_eff == S else B * H_q * (S * s_eff - s_eff * (s_eff - 1) / 2.0)
-    # Wait: fwd matmuls = 4 * pairs * D, bwd matmuls = 10 * pairs * D -> 14 * pairs * D FLOPs
+    attn_pairs = B * H_q * (S * s_eff - s_eff * (s_eff - 1) / 2.0)
     total_flops = 14.0 * attn_pairs * D
     tflops = (total_flops / 1e12) / (h_ms / 1e3)
     row["tflops"] = round(tflops, 2)
-    print(f"    -> Effective Tensor Core throughput: {tflops:.2f} TFLOP/s (Fwd+Bwd)")
+    print(f"    Effective Tensor Core throughput: {tflops:.2f} TFLOP/s (Fwd+Bwd)")
     return row
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark gfx942 HIP kernels vs Eager & torch.compile")
+    parser = argparse.ArgumentParser(description="Benchmark gfx942 HIP kernels against PyTorch")
     parser.add_argument("--out-json", type=str, default=None)
     args = parser.parse_args()
 

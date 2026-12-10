@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Scratch pretraining of an Inkling-2-Mini proxy model on streaming FineWeb-Edu."""
+"""Pretrain an Inkling-2-Mini proxy model from scratch on streaming FineWeb Edu."""
 
 from __future__ import annotations
 
@@ -37,7 +23,7 @@ from inkling2_rocm.train import (
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Pretrain Inkling-2-Mini proxy on streaming FineWeb-Edu")
+    p = argparse.ArgumentParser(description="Pretrain Inkling-2-Mini proxy on streaming FineWeb Edu")
     p.add_argument("--preset", default="proxy_small", choices=["proxy_tiny", "proxy_small", "proxy_medium"])
     p.add_argument("--tokenizer", default="thinkingmachines/Inkling-2-Mini")
     p.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
@@ -47,7 +33,7 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=200)
     p.add_argument("--warmup-steps", type=int, default=20)
     p.add_argument("--lr", type=float, default=6e-4)
-    p.add_argument("--bias-lr", type=float, default=2e-3, help="Aux-loss-free MoE balance bias update rate")
+    p.add_argument("--bias-lr", type=float, default=2e-3, help="Auxiliary loss free MoE bias update rate")
     p.add_argument("--qat", default=None, choices=[None, "mixed", "nvfp4", "mxfp8"])
     p.add_argument("--hip", action="store_true")
     p.add_argument("--log-every", type=int, default=10)
@@ -108,6 +94,7 @@ def main() -> None:
         loss.backward()
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
         optimizer.step()
+        # Update discrete expert routing biases after parameter step without disturbing gate gradients.
         update_moe_load_balance_bias(model, update_rate=args.bias_lr)
 
         torch.cuda.synchronize()
@@ -144,7 +131,7 @@ def main() -> None:
     final_window = sum(r["loss"] for r in history[-min(10, len(history)) :]) / min(10, len(history))
     mean_tok_s = sum(r["tok_per_s"] for r in history[2:]) / max(1, len(history[2:]))
     print(
-        f"\n[Done] InitLoss={init_window:.4f} -> FinalLoss={final_window:.4f} | "
+        f"\n[Done] InitLoss={init_window:.4f} to FinalLoss={final_window:.4f} | "
         f"MeanThroughput={mean_tok_s:.0f} tok/s | PeakVRAM={peak_gb:.2f} GB"
     )
 

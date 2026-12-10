@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inkling2-rocm"
 version = "0.1.0"
-description = "Zero-Megatron PyTorch and custom AMD ROCm/HIP (gfx942) training ecosystem for Inkling-2-Mini looped-MoE"
+description = "Standalone PyTorch and custom AMD ROCm HIP (gfx942) training ecosystem for Inkling-2-Mini looped MoE models"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Tasmai Keni" }]

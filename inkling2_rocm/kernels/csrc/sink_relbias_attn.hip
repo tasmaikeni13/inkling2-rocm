@@ -1,31 +1,30 @@
-// Copyright 2026 Tasmai Keni
+// Fused CDNA3 (gfx942) MFMA FlashAttention with Hidden State Conditioned Relative Bias
+// and Per Token Attention Sinks (Forward and Zero Atomic Backward)
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Hardware and algorithmic layout across the four kernels:
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//   1. CDNA3 16x16x16 MFMA Lane Geometry (`__builtin_amdgcn_mfma_f32_16x16x16bf16_1k`)
+//      Across one 64 thread wavefront, define `col = lane & 15` and `grp = lane >> 4`:
+//        Operand A [16, 16]     : lane holds 4 contiguous K elements along row `col`: A[col, grp*4 + 0..3]
+//        Operand B [16, 16]     : lane holds 4 contiguous K elements along col `col`: B[grp*4 + 0..3, col]
+//        Accumulator D [16, 16] : lane owns 4 rows of column `col`: D[grp*4 + 0..3, col]
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-// Fused CDNA3 (gfx942) MFMA 16x16x16 FlashAttention with Hidden-State-Conditioned
-// Relative Position Bias + Per-Token Attention Sinks (Forward + Zero-Atomic Backward).
+//      Because Accumulator D and Operand B share the exact same lane mapping (4 elements across
+//      groups at fixed `col`), computing S^T = K @ Q^T in forward puts S^T[k, q] in exact Operand B
+//      format with `q` pinned to `col` across the entire K/V loop! After online softmax, converting
+//      P^T to BF16 feeds straight into O^T += V^T @ P^T as Operand B with zero LDS transposes.
 //
-// Key design wins for MI300X (gfx942):
-//   1. Hardware MFMA (`__builtin_amdgcn_mfma_f32_16x16x16bf16_1k`) computing S^T = K @ Q^T
-//      and O^T = V^T @ P^T so P^T lands in exact MFMA operand B layout with ZERO register
-//      or LDS transposes of P, dP, or dS.
-//   2. Direct on-the-fly indexing of `rel_logits[b, h_q, q, q - k]` inside registers (4-wide
-//      adjacent keys `r=0..3` read contiguous `d = q - k`), eliminating the [B, H, Q, K] HBM
-//      bias allocation and 115ms `GatherBackward0` atomic `scatter_add_`.
-//   3. Zero-atomic `d_rel_logits` writes in `bwd_dq` (`k = q - d` is 1-to-1 per row `q`), and
-//      persistent GQA head looping in `bwd_dkdv` so `dK, dV` never require atomics.
-//   4. Per-token sink online softmax initialized cleanly as `m_0 = sink_q, l_0 = 1.0`,
-//      with closed-form sink gradient `d_sink_q = -exp(sink_q - LSE_q) * D_q`.
+//   2. On the Fly Relative Bias and Zero Atomic Backward (`d_rel_logits`)
+//      Instead of materializing `[B, H, Q, K]` via gather and triggering atomic `scatter_add_`
+//      in PyTorch backward, forward reads `rel_logits[b, h_q, q, q minus k]` straight into MFMA
+//      score registers. In backward `bwd_dq`, for fixed `(b, h_q, q)`, key index `k = q minus d` is
+//      one to one with distance `d`, so each lane writes `dS` directly into `d_rel_logits` with no
+//      atomics. Persistent GQA head looping inside `bwd_dkdv` also keeps `dK` and `dV` atomic free.
+//
+//   3. Virtual Sink Tokens and Closed Form Sink Gradient
+//      Every query row initializes running max `m_q = sink_q` and denominator `l_q = 1.0` with zero
+//      value vector (`V_sink = 0`), preventing division by zero when all real keys are masked.
+//      In `bwd_prep`, differentiating `P_{q,k}` gives `d_sink_q = -exp(sink_q - LSE_q) * D_q`.
 
 #include "common.cuh"
 
@@ -34,6 +33,7 @@ namespace inkling_hip {
 typedef short bf16x4 __attribute__((__vector_size__(8)));
 typedef float fp32x4 __attribute__((__vector_size__(16)));
 
+// Pack four 16 bit BF16 patterns into the hardware vector register layout expected by MFMA intrinsics.
 __device__ __forceinline__ bf16x4 pack_bf16x4(uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3) {
     bf16x4 v;
     v[0] = static_cast<short>(b0);
@@ -52,6 +52,7 @@ __device__ __forceinline__ bf16x4 u64_to_bf16x4(uint64_t u) {
     );
 }
 
+// Round 4 FP32 accumulator lanes into a single 64 bit word holding 4 packed BF16 values.
 __device__ __forceinline__ uint64_t fp32x4_to_u64_bf16(fp32x4 f) {
     uint16_t b0 = f32_to_bf16_rn(f[0]);
     uint16_t b1 = f32_to_bf16_rn(f[1]);
@@ -86,23 +87,26 @@ __device__ __forceinline__ void store_rel<float>(float* p, float v) { *p = v; }
 template <>
 __device__ __forceinline__ void store_rel<uint16_t>(uint16_t* p, float v) { *p = f32_to_bf16_rn(v); }
 
+// Reduce maximum across the four 16 lane groups (grp = 0..3) owning the same `col = lane & 15`.
+// Only two XOR shuffles (16 and 32) are needed to reduce across a whole query row.
 __device__ __forceinline__ float warp_grp_max4(float v) {
-    // Max across the 4 groups (grp = lane >> 4 -> offsets 16 and 32) holding fixed col = lane & 15
     v = fmaxf(v, __shfl_xor(v, 16, 64));
     v = fmaxf(v, __shfl_xor(v, 32, 64));
     return v;
 }
 
+// Sum across the four 16 lane groups owning the same column index `col`.
 __device__ __forceinline__ float warp_grp_sum4(float v) {
     v += __shfl_xor(v, 16, 64);
     v += __shfl_xor(v, 32, 64);
     return v;
 }
 
-// Cooperatively load [ROWS, D] BF16 matrix into LDS [ROWS, D_PAD] with uint64 (4x bf16)
+// Cooperatively stage a contiguous [ROWS, D] BF16 tile into padded LDS [ROWS, D_PAD] via 64 bit loads.
+// Padding D by 8 elements breaks LDS bank conflicts during both row major loads and column reads.
 template <int ROWS, int D, int D_PAD, int THREADS>
 __device__ __forceinline__ void load_tile_bf16_lds(
-    const uint16_t* __restrict__ src,  // points to [0, 0] at row_base
+    const uint16_t* __restrict__ src,
     uint16_t* __restrict__ lds,
     int valid_rows
 ) {
@@ -117,7 +121,7 @@ __device__ __forceinline__ void load_tile_bf16_lds(
     }
 }
 
-// Cooperatively load [ROWS, H, D] BF16 (strided by H*D per token, e.g. dO) into LDS [ROWS, D_PAD]
+// Cooperatively stage a strided [ROWS, H, D] token first BF16 slice (such as dO) into padded LDS.
 template <int ROWS, int D, int D_PAD, int THREADS>
 __device__ __forceinline__ void load_tile_bshd_bf16_lds(
     const uint16_t* __restrict__ src_tok0,
@@ -137,10 +141,8 @@ __device__ __forceinline__ void load_tile_bshd_bf16_lds(
     }
 }
 
-// ============================================================================
-// 1. FORWARD: Fused MFMA Sink + Conditioned-RelBias FlashAttention
-//    Grid: (ceil(S / 64), H_q, B), Block: 256 threads (4 wavefronts x 16 queries)
-// ============================================================================
+// Section 1: Forward MFMA Attention Kernel
+// Grid: (ceil(S / 64), H_q, B), Block: 256 threads (4 wavefronts x 16 query rows = Bq 64)
 
 template <int HEAD_DIM, typename TRel, typename TSink>
 __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
@@ -150,14 +152,14 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     const TRel* __restrict__ rel_logits,     // [B, H_q, S, R] or nullptr
     const TSink* __restrict__ sinks,         // [B, H_q, S]
     const uint8_t* __restrict__ k_mask,      // [B, S] or nullptr
-    uint16_t* __restrict__ O,                // [B, S, H_q, D]
+    uint16_t* __restrict__ O,                // [B, S, H_q, D] output written directly in token major layout
     float* __restrict__ LSE,                 // [B, H_q, S]
     int B,
     int H_q,
     int H_kv,
     int S,
     int R,
-    int window,                              // <=0 means full causal, >0 sliding window
+    int window,                              // <= 0 denotes full causal; > 0 enforces sliding window
     float attn_scale
 ) {
     constexpr int Bq = 64;
@@ -173,10 +175,13 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     int group_size = H_q / H_kv;
     int h_kv = h_q / group_size;
 
-    int wid = threadIdx.x >> 6;        // 0..3
-    int lane = threadIdx.x & 63;       // 0..63
-    int col = lane & 15;               // 0..15 (q_local)
-    int grp = lane >> 4;               // 0..3
+    // Partition 256 threads into 4 wavefronts owning 16 distinct query tokens each.
+    // Within each wavefront, `col` identifies the fixed query token and `grp` splits
+    // hidden dimension chunks (4 elements per chunk per 16 wide tile).
+    int wid = threadIdx.x >> 6;
+    int lane = threadIdx.x & 63;
+    int col = lane & 15;
+    int grp = lane >> 4;
 
     int q0_w = q0 + wid * 16;
     int q_glob = q0_w + col;
@@ -185,7 +190,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     int64_t q_head_off = (static_cast<int64_t>(b) * H_q + h_q) * S;
     int64_t kv_head_off = (static_cast<int64_t>(b) * H_kv + h_kv) * S;
 
-    // Keep wavefront's Q [16, D] in registers across ALL K/V blocks!
+    // Load this wavefront's [16, D] query slice into registers once as MFMA Operand B.
     bf16x4 q_reg[D_TILES];
     if (q_valid) {
         const uint64_t* q_row = reinterpret_cast<const uint64_t*>(Q + (q_head_off + q_glob) * HEAD_DIM);
@@ -198,7 +203,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
         for (int dt = 0; dt < D_TILES; ++dt) q_reg[dt] = pack_bf16x4(0, 0, 0, 0);
     }
 
-    // Online softmax initialization with per-token attention sink!
+    // Seed online softmax with the virtual per token sink token (`l_0 = 1.0`, `O_0 = 0`).
     float sink_val = q_valid ? load_rel(&sinks[q_head_off + q_glob]) : 0.0f;
     float m_q = sink_val;
     float l_q = 1.0f;
@@ -207,6 +212,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     #pragma unroll
     for (int dt = 0; dt < D_TILES; ++dt) o_t_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    // Union LDS across K/V tile streaming and the coalesced O epilogue store (17.4 KB for D=128).
     union SmemFwd {
         struct {
             uint16_t K[Bc * D_PAD];
@@ -218,6 +224,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     uint16_t* lds_K = smem.kv.K;
     uint16_t* lds_V = smem.kv.V;
 
+    // Narrow the key scan bounds to keys reachable by queries inside `[q0, q0 + Bq)`.
     int k_start = (window > 0) ? max(0, ((q0 - window + 1) / Bc) * Bc) : 0;
     int k_end = min(S, q0 + Bq);
 
@@ -234,7 +241,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
             V + (kv_head_off + k0) * HEAD_DIM, lds_V, valid_k_rows);
         __syncthreads();
 
-        // 1. S^T = K @ Q^T (2 key sub-blocks of 16 -> 8 keys per lane)
+        // Compute S^T = K @ Q^T across two 16 key subblocks. Each lane accumulates 4 keys per subblock.
         fp32x4 st[2];
         #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
@@ -248,7 +255,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
             }
         }
 
-        // 2. Apply scale, conditioned RelBias, causal/window/pad mask, online softmax
+        // Apply attention scale, on the fly relative bias at dist = q_glob minus kg, and causal/window/pad masks.
         float local_max = -INFINITY;
         uint32_t valid_bits = 0u;
         #pragma unroll
@@ -273,6 +280,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
             }
         }
 
+        // Synchronize row maxima and running exponentials across the 4 groups sharing query `col`.
         float tile_max = warp_grp_max4(local_max);
         float m_new = fmaxf(m_q, tile_max);
         float rescale = expf(m_q - m_new);
@@ -295,6 +303,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
         l_q = l_q * rescale + tile_sum;
         m_q = m_new;
 
+        // Accumulate O^T += V^T @ P^T directly in MFMA units without transposing P^T.
         #pragma unroll
         for (int dt = 0; dt < D_TILES; ++dt) {
             o_t_acc[dt] *= rescale;
@@ -314,7 +323,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
         __syncthreads();
     }
 
-    // Store LSE [B, H_q, S] and O [B, S, H_q, D] (reuse smem union!)
+    // Store LSE [B, H_q, S] once per query row, then transpose normalize O into LDS for coalesced [B, S, H_q, D] writes.
     float inv_l = 1.0f / l_q;
     if (q_valid && grp == 0) {
         LSE[q_head_off + q_glob] = m_q + logf(l_q);
@@ -345,9 +354,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     }
 }
 
-// ============================================================================
-// 2. BACKWARD PREP: Compute D_q = sum_d(dO * O) and d_sink = -exp(sink - LSE) * D_q
-// ============================================================================
+// Section 2: Backward Prep Kernel (D_q = sum_d(dO * O) and d_sink_q = -exp(sink_q - LSE_q) * D_q)
 
 template <int HEAD_DIM, typename TSink>
 __global__ void sink_relbias_bwd_prep_kernel(
@@ -361,9 +368,9 @@ __global__ void sink_relbias_bwd_prep_kernel(
     int H_q,
     int S
 ) {
-    // 16 lanes cooperatively process 1 (b, h, q) row -> 4 rows per wavefront64, 16 rows per 256-thread CTA!
-    int row_in_cta = threadIdx.x >> 4;  // 0..15
-    int sub_lane = threadIdx.x & 15;    // 0..15
+    // Assign 16 lanes per query token row (16 rows per 256 thread CTA).
+    int row_in_cta = threadIdx.x >> 4;
+    int sub_lane = threadIdx.x & 15;
     int64_t global_row = static_cast<int64_t>(blockIdx.x) * 16 + row_in_cta;
     int64_t total_rows = static_cast<int64_t>(B) * H_q * S;
     if (global_row >= total_rows) return;
@@ -376,7 +383,7 @@ __global__ void sink_relbias_bwd_prep_kernel(
     int64_t tok_head_off = (static_cast<int64_t>(b) * S * H_q + static_cast<int64_t>(q) * H_q + h_q) * HEAD_DIM;
     float sum_d = 0.0f;
 
-    // 16 lanes cover HEAD_DIM: D=64 -> 4 elems (uint64_t); D=128 -> 8 elems (uint4)
+    // Use 128 bit uint4 loads for D=128 (8 elements per lane) and 64 bit uint64 loads for D=64 (4 elements per lane).
     if constexpr (HEAD_DIM == 128) {
         uint4 o_v = reinterpret_cast<const uint4*>(O + tok_head_off)[sub_lane];
         uint4 do_v = reinterpret_cast<const uint4*>(dO + tok_head_off)[sub_lane];
@@ -412,10 +419,8 @@ __global__ void sink_relbias_bwd_prep_kernel(
     }
 }
 
-// ============================================================================
-// 3. BACKWARD dQ + ZERO-ATOMIC d_rel_logits
-//    Grid: (ceil(S / 64), H_q, B), Block: 256 threads
-// ============================================================================
+// Section 3: Backward dQ and Atomic Free d_rel_logits Kernel
+// Grid: (ceil(S / 64), H_q, B), Block: 256 threads
 
 template <int HEAD_DIM, typename TRel>
 __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
@@ -428,7 +433,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
     const float* __restrict__ D_in,          // [B, H_q, S]
     const uint8_t* __restrict__ k_mask,      // [B, S] or nullptr
     uint16_t* __restrict__ dQ,               // [B, H_q, S, D]
-    TRel* __restrict__ d_rel_logits,         // [B, H_q, S, R] or nullptr (pre-zeroed)
+    TRel* __restrict__ d_rel_logits,         // [B, H_q, S, R] or nullptr (prezeroed)
     int B,
     int H_q,
     int H_kv,
@@ -466,6 +471,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
     bf16x4 do_reg[D_TILES];
     fp32x4 dq_t_acc[D_TILES];
 
+    // Hold both Q and dO slices in registers while K and V stream through LDS.
     if (q_valid) {
         const uint64_t* q_row = reinterpret_cast<const uint64_t*>(Q + (q_head_off + q_glob) * HEAD_DIM);
         int64_t do_off = (static_cast<int64_t>(b) * S * H_q + static_cast<int64_t>(q_glob) * H_q + h_q) * HEAD_DIM;
@@ -518,6 +524,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
             V + (kv_head_off + k0) * HEAD_DIM, lds_V, valid_k_rows);
         __syncthreads();
 
+        // Recompute S^T = K @ Q^T and attention value gradient dP^T = V @ dO^T in parallel.
         fp32x4 st[2];
         fp32x4 dpt[2];
         #pragma unroll
@@ -536,6 +543,8 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
             }
         }
 
+        // Derive dS^T = P^T * (dP^T - D_q). Every (q_glob, kg) pair maps uniquely to distance
+        // `dist = q_glob minus kg`, allowing direct lock free writes to d_rel_logits.
         bf16x4 dst_bf[2];
         #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
@@ -557,7 +566,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
                     float dsv = p * (dpt[kb][r] - d_val);
                     ds[r] = dsv;
                     if (drel_q_ptr != nullptr && dist < R) {
-                        store_rel(&drel_q_ptr[dist], dsv);  // Zero atomics!
+                        store_rel(&drel_q_ptr[dist], dsv);
                     }
                 } else {
                     ds[r] = 0.0f;
@@ -566,7 +575,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
             dst_bf[kb] = fp32x4_to_bf16x4(ds);
         }
 
-        // dQ^T += K^T @ dS^T (scaled once by attn_scale at exit!)
+        // Accumulate dQ^T += K^T @ dS^T, multiplying by attn_scale once before storing out.
         #pragma unroll
         for (int dt = 0; dt < D_TILES; ++dt) {
             #pragma unroll
@@ -585,6 +594,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
         __syncthreads();
     }
 
+    // Flush dQ [B, H_q, S, D] through union LDS to coalesce global HBM transactions.
     uint16_t* lds_dQ = smem.dQ;
     if (q_valid) {
         int q_lds = wid * 16 + col;
@@ -609,10 +619,8 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
     }
 }
 
-// ============================================================================
-// 4. BACKWARD dK, dV (Persistent GQA Q-head loop -> ZERO atomics!)
-//    Grid: (ceil(S / 64), H_kv, B), Block: 256 threads (4 wavefronts x 16 keys)
-// ============================================================================
+// Section 4: Backward dK and dV with Persistent GQA Head Loop (Zero Atomics)
+// Grid: (ceil(S / 64), H_kv, B), Block: 256 threads (4 wavefronts x 16 keys = Bc 64)
 
 template <int HEAD_DIM, typename TRel>
 __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
@@ -647,10 +655,12 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
     int group_size = H_q / H_kv;
     int h_q_start = h_kv * group_size;
 
+    // Here `col` selects the fixed key token per lane, so S = Q @ K^T and dP = dO @ V^T
+    // leave P and dS aligned with Operand B for dV^T += dO^T @ P and dK^T += Q^T @ dS.
     int wid = threadIdx.x >> 6;
     int lane = threadIdx.x & 63;
-    int col = lane & 15;   // key local index in 0..15!
-    int grp = lane >> 4;   // q or d chunk in 0..3!
+    int col = lane & 15;
+    int grp = lane >> 4;
 
     int k0_w = k0 + wid * 16;
     int k_glob = k0_w + col;
@@ -663,6 +673,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
     fp32x4 dk_t_acc[D_TILES];
     fp32x4 dv_t_acc[D_TILES];
 
+    // Hold this CTA's K and V slice in registers across every GQA query head in the group.
     if (k_glob < S) {
         const uint64_t* k_row = reinterpret_cast<const uint64_t*>(K + (kv_head_off + k_glob) * HEAD_DIM);
         const uint64_t* v_row = reinterpret_cast<const uint64_t*>(V + (kv_head_off + k_glob) * HEAD_DIM);
@@ -683,7 +694,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
         }
     }
 
-    // Share LDS between (Q, dO) loop and (dK -> dV) sequential epilogue flush to stay at 17.4KB LDS
+    // Reuse one 17.4 KB LDS union across (Q, dO) tile streaming and the sequential dK, dV flush.
     union SmemDkDv {
         struct {
             uint16_t Q[Bq * D_PAD];
@@ -726,7 +737,6 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
                 int q_base_lds = qb * 16;
                 int q_row_lds = q_base_lds + col;
 
-                // S = Q @ K^T and dP = dO @ V^T (result: m = q_base + grp*4 + r, n = k0_w + col)
                 fp32x4 s_acc = {0.0f, 0.0f, 0.0f, 0.0f};
                 fp32x4 dp_acc = {0.0f, 0.0f, 0.0f, 0.0f};
                 #pragma unroll
@@ -763,7 +773,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
                 bf16x4 p_bf = fp32x4_to_bf16x4(p_f);
                 bf16x4 ds_bf = fp32x4_to_bf16x4(ds_f);
 
-                // dV^T += dO^T @ P and dK^T += Q^T @ dS (both yield m = d_tile*16+grp*4+r, n = k0_w+col)
+                // Both dV^T += dO^T @ P and dK^T += Q^T @ dS accumulate over query tiles in registers.
                 #pragma unroll
                 for (int dt = 0; dt < D_TILES; ++dt) {
                     int ql_b = q_base_lds + grp * 4;
@@ -788,7 +798,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
         }
     }
 
-    // Coalesced dK then dV write via shared 17.4KB smem.out
+    // Sequentially flush dK and dV through shared LDS so total LDS remains bounded at 17.4 KB.
     constexpr int D4 = HEAD_DIM / 4;
     constexpr int OUT_VEC4 = Bc * D4;
     uint16_t* lds_out = smem.out;
@@ -833,9 +843,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
     }
 }
 
-// ============================================================================
-// Host Launchers (pure HIP pointers + hipStream_t)
-// ============================================================================
+// Host dispatch templates mapping runtime head dimension and bias/sink dtypes cleanly.
 
 template <int HEAD_DIM>
 void dispatch_sink_relbias_fwd(

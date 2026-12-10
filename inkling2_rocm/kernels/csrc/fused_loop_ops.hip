@@ -1,26 +1,22 @@
-// Copyright 2026 Tasmai Keni
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 #include "common.cuh"
 
 namespace inkling_hip {
 
-// ============================================================================
-// 1. Fused Softcapped SwiGLU (Forward + Backward)
-//    out = (tanh(g / cap_g) * cap_g * sigmoid(g) * tanh(u / cap_u) * cap_u)
-//    Vectorized 4x bf16 (uint64) loads/stores on aligned dims, scalar tail safe.
-// ============================================================================
+// Section 1: Fused Softcapped SwiGLU Activation (Forward and Backward)
+//
+// Forward equation:
+//   g_cap = tanh(g / cap_g) * cap_g
+//   sig   = sigmoid(g)
+//   u_cap = tanh(u / cap_u) * cap_u
+//   out   = g_cap * sig * u_cap
+//
+// Backward derivatives reuse cached intermediate tanh/sigmoid quantities:
+//   d_gcap = 1 - tanh(g / cap_g)^2
+//   d_sig  = sig * (1 - sig)
+//   dg     = grad_out * u_cap * (d_gcap * sig + g_cap * d_sig)
+//   du     = grad_out * g_cap * sig * (1 - tanh(u / cap_u)^2)
+//
+// The aligned BF16 fast path processes 4 elements at a time via 64 bit uint64_t loads.
 
 template <typename T>
 __device__ __forceinline__ float load_elem(const T* p);
@@ -55,6 +51,7 @@ __global__ void softcapped_swiglu_fwd_bf16_vec4_kernel(
     int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (row >= n_rows || col >= inter_vec4) return;
 
+    // Input rows pack gate first followed immediately by up: [..., 2 * inter_vec4].
     int64_t g_idx = row * (2 * inter_vec4) + col;
     int64_t u_idx = g_idx + inter_vec4;
     int64_t o_idx = row * inter_vec4 + col;
@@ -289,24 +286,34 @@ void launch_softcapped_swiglu_bwd(
     }
 }
 
-// ============================================================================
-// 2. Fused Block Attention Residuals (AttnRes) + Message Attention Residual
-//    block_states: [N_tok, M, D] (bf16 or fp32), partial: [N_tok, D] (bf16 or fp32)
-//    query: [Q, D] (fp32)
-//    Saves inv_rms [N_tok, M+1] and weights [N_tok, Q, M+1] for zero-recompute bwd!
-// ============================================================================
+// Section 2: Fused Block Attention Residuals and Message Attention Residuals
+//
+// Inputs per token:
+//   M historical block states (`block_states[N_tok, M, D]`) plus 1 partial vector (`partial[N_tok, D]`)
+//   forming N = M + 1 depth entries stacked logically without concatenating in HBM.
+//
+// Forward steps per token:
+//   1. Compute inv_rms[m] = rsqrt(mean_d(x_m^2) + eps) for each depth vector x_m.
+//   2. Form dot products (query[q] dot (x_m * inv_rms[m])) / sqrt(D) and softmax over m = 0..N-1.
+//   3. Accumulate out[q, d] = sum_m weights[q, m] * x_m[d] * inv_rms[m].
+//
+// Saving `inv_rms` and `weights` enables an exact analytical backward pass in 3 LDS/register
+// passes per persistent CTA with zero HBM atomic updates on `query`:
+//   - Softmax Jacobian: d_logits[q, m] = w[q, m] * (d_w[q, m] - sum_k w[q, k] * d_w[q, k])
+//   - Normalized state grad: dv_m = sum_q (w[q, m] * d_out[q] + attn_scale * d_logits[q, m] * query[q])
+//   - RMSNorm chain rule: dx_m = inv_rms[m] * (dv_m - v_m * mean_d(dv_m * v_m)), where v_m = x_m * inv_rms[m].
 
 constexpr int MAX_BLOCKS = 16;
 constexpr int MAX_QUERIES = 8;
 
-// Fast Single-Wavefront64 LDS + Vec4 BF16 path when N * D * 2 <= 49152 and D % 4 == 0
+// Single wavefront64 LDS fast forward path (used when N * D * 2 bytes <= 48 KB and D divisible by 4).
 __global__ void block_attn_res_fwd_bf16_vec4_kernel(
-    const uint64_t* __restrict__ block_states,  // [N_tok, M, D/4]
-    const uint64_t* __restrict__ partial,       // [N_tok, D/4]
-    const float4* __restrict__ query,           // [Q, D/4]
-    float4* __restrict__ out,                   // [N_tok, Q, D/4]
-    float* __restrict__ inv_rms_out,            // [N_tok, M+1]
-    float* __restrict__ weights_out,            // [N_tok, Q, M+1]
+    const uint64_t* __restrict__ block_states,  // [N_tok, M, D / 4]
+    const uint64_t* __restrict__ partial,       // [N_tok, D / 4]
+    const float4* __restrict__ query,           // [Q, D / 4]
+    float4* __restrict__ out,                   // [N_tok, Q, D / 4]
+    float* __restrict__ inv_rms_out,            // [N_tok, M + 1]
+    float* __restrict__ weights_out,            // [N_tok, Q, M + 1]
     int64_t N_tok,
     int M,
     int Q,
@@ -320,13 +327,14 @@ __global__ void block_attn_res_fwd_bf16_vec4_kernel(
     if (tok >= N_tok) return;
 
     int N = M + 1;
-    int lane = threadIdx.x;  // [0..63]
+    int lane = threadIdx.x;
     const uint64_t* bs_tok = block_states + tok * M * D4;
     const uint64_t* p_tok = partial + tok * D4;
 
     float inv_r_arr[MAX_BLOCKS];
     float weights_mat[MAX_QUERIES * MAX_BLOCKS];
 
+    // Stage all N depth vectors once into LDS while accumulating squared norms and query dot products.
     for (int m = 0; m < N; ++m) {
         float sum_sq = 0.0f;
         float q_dots[MAX_QUERIES];
@@ -350,7 +358,7 @@ __global__ void block_attn_res_fwd_bf16_vec4_kernel(
             }
         }
 
-        // Single-wavefront reduction leaves identical sum in ALL 64 lanes!
+        // Single wavefront reduction distributes identical totals to every lane with zero barriers.
         float total_sq = warp_reduce_sum(sum_sq);
         float inv_r = rsqrtf(total_sq / static_cast<float>(D) + eps);
         inv_r_arr[m] = inv_r;
@@ -362,7 +370,7 @@ __global__ void block_attn_res_fwd_bf16_vec4_kernel(
         }
     }
 
-    // All 64 lanes run identical softmax in registers (no barrier!)
+    // All 64 lanes hold identical logits and evaluate depth softmax in registers.
     for (int q = 0; q < Q; ++q) {
         float mx = -INFINITY;
         for (int m = 0; m < N; ++m) mx = fmaxf(mx, weights_mat[q * MAX_BLOCKS + m]);
@@ -380,7 +388,7 @@ __global__ void block_attn_res_fwd_bf16_vec4_kernel(
         }
     }
 
-    // Re-read states from fast LDS (each lane reads its own d4 entries!) and store float4
+    // Reconstruct normalized vectors from LDS and write weighted outputs straight to float4.
     float4* out_tok = out + tok * Q * D4;
     for (int d4 = lane; d4 < D4; d4 += 64) {
         float4 acc[MAX_QUERIES];
@@ -407,17 +415,19 @@ __global__ void block_attn_res_fwd_bf16_vec4_kernel(
     }
 }
 
+// Persistent register cached backward kernel for Q <= 2 and D <= 3072.
+// Keeping `query`, `d_out`, and `dq_acc` in VGPRs avoids repeated HBM partial writes per token.
 template <int THREADS = 256>
 __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
-    const float4* __restrict__ d_out,           // [N_tok, Q, D/4]
-    const uint64_t* __restrict__ block_states,  // [N_tok, M, D/4]
-    const uint64_t* __restrict__ partial,       // [N_tok, D/4]
-    const float4* __restrict__ query,           // [Q, D/4]
+    const float4* __restrict__ d_out,           // [N_tok, Q, D / 4]
+    const uint64_t* __restrict__ block_states,  // [N_tok, M, D / 4]
+    const uint64_t* __restrict__ partial,       // [N_tok, D / 4]
+    const float4* __restrict__ query,           // [Q, D / 4]
     const float* __restrict__ inv_rms_in,       // [N_tok, N]
     const float* __restrict__ weights_in,       // [N_tok, Q, N]
-    uint64_t* __restrict__ d_block_states,      // [N_tok, M, D/4]
-    uint64_t* __restrict__ d_partial,           // [N_tok, D/4]
-    float4* __restrict__ d_query_partial,       // [gridDim.x, Q, D/4] (write-only once at exit)
+    uint64_t* __restrict__ d_block_states,      // [N_tok, M, D / 4]
+    uint64_t* __restrict__ d_partial,           // [N_tok, D / 4]
+    float4* __restrict__ d_query_partial,       // [gridDim.x, Q, D / 4] written once upon completion
     int64_t N_tok,
     int M,
     int Q,
@@ -425,7 +435,6 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
     int D,
     float attn_scale
 ) {
-    // Handles Q <= 2 and D4 <= 3 * THREADS (D <= 3072) with full register caching of query, d_out, and dq_acc.
     extern __shared__ uint64_t lds_bwd_vec4[];
     __shared__ float s_dw[2 * MAX_BLOCKS];
     __shared__ float s_dlogits[2 * MAX_BLOCKS];
@@ -471,7 +480,7 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
             }
         }
 
-        // Pass 1: Read block_states/partial ONCE into LDS and compute s_dw
+        // Pass 1: Read block_states and partial once from HBM into LDS while computing d_w = sum(d_out * v_m).
         for (int m = 0; m < N; ++m) {
             float ir = ir_tok[m];
             float dw0 = 0.0f, dw1 = 0.0f;
@@ -501,6 +510,7 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
         }
         __syncthreads();
 
+        // Thread 0 computes softmax logit gradients `d_logits[q, m]` across small M (<= 16).
         if (tid == 0) {
             for (int q = 0; q < Q; ++q) {
                 float dot_w = 0.0f;
@@ -512,7 +522,7 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
         }
         __syncthreads();
 
-        // Pass 2: Compute s_mean_dv_v[m] purely from LDS + registers (zero HBM reads!)
+        // Pass 2: Compute RMSNorm dot scalar `mean_d(dv_m * v_m)` strictly from LDS and registers.
         for (int m = 0; m < N; ++m) {
             float ir = ir_tok[m];
             float w0 = w_tok[m], sdl0 = attn_scale * s_dlogits[m];
@@ -547,7 +557,7 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
         }
         __syncthreads();
 
-        // Pass 3: Store d_bs / d_partial and accumulate dq_acc strictly in registers!
+        // Pass 3: Write `d_block_states` and `d_partial` while accumulating `dq_acc` in registers.
         for (int m = 0; m < N; ++m) {
             float ir = ir_tok[m];
             float mdv = s_mean_dv_v[m];
@@ -598,6 +608,7 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
         __syncthreads();
     }
 
+    // Flush per CTA accumulated query gradient once at exit.
     float4* dq_cta = d_query_partial + static_cast<int64_t>(blockIdx.x) * Q * D4;
     #pragma unroll
     for (int q = 0; q < 2; ++q) {
@@ -611,16 +622,17 @@ __global__ void block_attn_res_bwd_bf16_vec4_reg_kernel(
     }
 }
 
+// Single wavefront64 fallback backward path supporting Q > 2 (for MessageAttnRes Q = 4) and vec4 BF16.
 __global__ void block_attn_res_bwd_bf16_vec4_kernel(
-    const float4* __restrict__ d_out,           // [N_tok, Q, D/4]
-    const uint64_t* __restrict__ block_states,  // [N_tok, M, D/4]
-    const uint64_t* __restrict__ partial,       // [N_tok, D/4]
-    const float4* __restrict__ query,           // [Q, D/4]
+    const float4* __restrict__ d_out,           // [N_tok, Q, D / 4]
+    const uint64_t* __restrict__ block_states,  // [N_tok, M, D / 4]
+    const uint64_t* __restrict__ partial,       // [N_tok, D / 4]
+    const float4* __restrict__ query,           // [Q, D / 4]
     const float* __restrict__ inv_rms_in,       // [N_tok, N]
     const float* __restrict__ weights_in,       // [N_tok, Q, N]
-    uint64_t* __restrict__ d_block_states,      // [N_tok, M, D/4]
-    uint64_t* __restrict__ d_partial,           // [N_tok, D/4]
-    float4* __restrict__ d_query_partial,       // [gridDim.x, Q, D/4]
+    uint64_t* __restrict__ d_block_states,      // [N_tok, M, D / 4]
+    uint64_t* __restrict__ d_partial,           // [N_tok, D / 4]
+    float4* __restrict__ d_query_partial,       // [gridDim.x, Q, D / 4]
     int64_t N_tok,
     int M,
     int Q,
@@ -644,7 +656,6 @@ __global__ void block_attn_res_bwd_bf16_vec4_kernel(
         float dlogits_mat[MAX_QUERIES * MAX_BLOCKS];
         float mean_dv_v_arr[MAX_BLOCKS];
 
-        // Pass 1: Read block_states/partial ONCE into LDS and compute s_dw
         for (int m = 0; m < N; ++m) {
             float ir = ir_tok[m];
             float dw_loc[MAX_QUERIES];
@@ -676,7 +687,6 @@ __global__ void block_attn_res_bwd_bf16_vec4_kernel(
             }
         }
 
-        // Pass 2: Read from LDS + L1 do/query to compute mean_dv_v[m]
         for (int m = 0; m < N; ++m) {
             float ir = ir_tok[m];
             float dv_v_loc = 0.0f;
@@ -702,7 +712,6 @@ __global__ void block_attn_res_bwd_bf16_vec4_kernel(
             mean_dv_v_arr[m] = warp_reduce_sum(dv_v_loc) / static_cast<float>(D);
         }
 
-        // Pass 3: Store uint64_t dx and accumulate d_query_partial
         for (int d4 = lane; d4 < D4; d4 += 64) {
             float4 dq_loc[MAX_QUERIES];
             for (int q = 0; q < Q; ++q) dq_loc[q] = dq_cta[q * D4 + d4];
@@ -750,14 +759,15 @@ __global__ void block_attn_res_bwd_bf16_vec4_kernel(
     }
 }
 
+// Scalar general kernels handling FP32, mixed FP32/BF16, or unaligned hidden dimensions.
 template <typename TB, typename TP, int THREADS>
 __global__ void block_attn_res_fwd_kernel(
     const TB* __restrict__ block_states,  // [N_tok, M, D]
     const TP* __restrict__ partial,       // [N_tok, D]
     const float* __restrict__ query,      // [Q, D]
     float* __restrict__ out,              // [N_tok, Q, D]
-    float* __restrict__ inv_rms_out,      // [N_tok, M+1]
-    float* __restrict__ weights_out,      // [N_tok, Q, M+1]
+    float* __restrict__ inv_rms_out,      // [N_tok, M + 1]
+    float* __restrict__ weights_out,      // [N_tok, Q, M + 1]
     int64_t N_tok,
     int M,
     int Q,
@@ -1099,20 +1109,22 @@ void launch_block_attn_res_bwd(
     }
 }
 
-// ============================================================================
-// 3. Fused Causal ShortConv1D + Residual Scaling in native (B, S, C) layout
-//    S-tiled + Vec4 BF16 register rolling window -> saturates all 304 MI300X CUs!
-// ============================================================================
+// Section 3: Sequence Tiled Causal ShortConv1D in Token Major [B, S, C] Layout
+//
+// Operates directly on contiguous [B, S, C] activations without MIOpen channel first
+// transposes. Each thread handles 4 channels via uint64_t loads while stepping through a
+// short sequence tile (`CONV_FWD_TILE_S` = 8 forward, `CONV_BWD_TILE_S` = 16 backward),
+// keeping lagged input or future `grad_out` history in a small rolling register buffer.
 
 constexpr int MAX_CONV_K = 8;
 constexpr int CONV_FWD_TILE_S = 8;
 constexpr int CONV_BWD_TILE_S = 16;
 
 __global__ void short_conv1d_fwd_bf16_vec4_kernel(
-    const uint64_t* __restrict__ x,   // [B, S, C/4]
+    const uint64_t* __restrict__ x,   // [B, S, C / 4]
     const float* __restrict__ w,      // [C, K]
     const uint8_t* __restrict__ mask, // [B, S] or nullptr
-    uint64_t* __restrict__ out,       // [B, S, C/4]
+    uint64_t* __restrict__ out,       // [B, S, C / 4]
     int B,
     int S,
     int C4,
@@ -1131,7 +1143,7 @@ __global__ void short_conv1d_fwd_bf16_vec4_kernel(
         for (int j = 0; j < K; ++j) w_reg[ch][j] = w[(c + ch) * K + j];
     }
 
-    // Rolling window buf[0..K-2] holds lagged history tokens, slot K-1 will be filled per step
+    // Prime the rolling register buffer with the K minus 1 masked history tokens preceding s0.
     float hist[MAX_CONV_K][4];
     for (int j = 0; j < K - 1; ++j) {
         int src_s = s0 - (K - 1) + j;
@@ -1160,6 +1172,7 @@ __global__ void short_conv1d_fwd_bf16_vec4_kernel(
         float res3 = bf16_to_f32(static_cast<uint16_t>((v4 >> 48) & 0xFFFFu));
         bool valid_s = (mask == nullptr) || (mask[b * S + s] != 0);
 
+        // Residual skip uses raw unmasked x[s], whereas convolution taps zero out padded positions.
         hist[K - 1][0] = valid_s ? res0 : 0.0f;
         hist[K - 1][1] = valid_s ? res1 : 0.0f;
         hist[K - 1][2] = valid_s ? res2 : 0.0f;
@@ -1189,11 +1202,11 @@ __global__ void short_conv1d_fwd_bf16_vec4_kernel(
 }
 
 __global__ void short_conv1d_bwd_bf16_vec4_kernel(
-    const uint64_t* __restrict__ grad_out, // [B, S, C/4]
-    const uint64_t* __restrict__ x,        // [B, S, C/4]
+    const uint64_t* __restrict__ grad_out, // [B, S, C / 4]
+    const uint64_t* __restrict__ x,        // [B, S, C / 4]
     const float* __restrict__ w,           // [C, K]
     const uint8_t* __restrict__ mask,      // [B, S] or nullptr
-    uint64_t* __restrict__ grad_x,         // [B, S, C/4]
+    uint64_t* __restrict__ grad_x,         // [B, S, C / 4]
     float* __restrict__ grad_w,            // [C, K]
     int B,
     int S,
@@ -1218,7 +1231,7 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
     }
 
     int64_t batch_off = static_cast<int64_t>(b) * S * C4 + c4;
-    // go_win[r] stores grad_out[s + r] * inv_scale for r = 0..K-1
+    // Rolling window go_win[r] caches scaled downstream gradient grad_out[s + r] * inv_scale.
     float go_win[MAX_CONV_K][4];
     for (int r = 0; r < K - 1; ++r) {
         int rs = s0 + r;
@@ -1263,6 +1276,7 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
             xv[2] = bf16_to_f32(static_cast<uint16_t>((x4 >> 32) & 0xFFFFu));
             xv[3] = bf16_to_f32(static_cast<uint16_t>((x4 >> 48) & 0xFFFFu));
 
+            // Causal filter tap j multiplies position s + (K - 1 - j) in the transpose convolution.
             for (int j = 0; j < K; ++j) {
                 int lag = (K - 1) - j;
                 #pragma unroll
@@ -1290,6 +1304,7 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
         }
     }
 
+    // Accumulate weight gradients across sequence tiles safely into [C, K].
     #pragma unroll
     for (int ch = 0; ch < 4; ++ch) {
         for (int j = 0; j < K; ++j) {
@@ -1339,7 +1354,7 @@ __global__ void short_conv1d_bwd_kernel(
     const float* __restrict__ w,      // [C, K]
     const uint8_t* __restrict__ mask, // [B, S] or nullptr
     T* __restrict__ grad_x,           // [B, S, C]
-    float* __restrict__ grad_w,       // [C, K] (zero-init)
+    float* __restrict__ grad_w,       // [C, K] (prezeroed)
     int B,
     int S,
     int C,

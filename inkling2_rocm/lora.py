@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Lightweight LoRA adapters for single-MI300X fine-tuning of Inkling-2-Mini."""
+"""Low rank adaptation utilities for fine tuning Inkling-2-Mini on a single MI300X GPU."""
 
 from __future__ import annotations
 
@@ -24,6 +10,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+# Attention projections and cross pass message down projections share weights cleanly
+# across loop iterations and adapt the whole decoder without modifying dense MoE tensors.
 DEFAULT_LORA_TARGETS: tuple[str, ...] = (
     "q_proj.linear",
     "k_proj.linear",
@@ -38,7 +26,7 @@ DEFAULT_LORA_TARGETS: tuple[str, ...] = (
 
 
 class LoRALinear(nn.Module):
-    """Wrap a frozen ``nn.Linear`` layer with trainable low-rank ``B @ A`` adapters."""
+    """Wrap a frozen linear layer with trainable rank `r` factors `(alpha / r) * B @ A`."""
 
     def __init__(
         self,
@@ -50,6 +38,8 @@ class LoRALinear(nn.Module):
         super().__init__()
         if rank <= 0:
             raise ValueError(f"LoRA rank must be > 0, got {rank}")
+
+        # Freeze the underlying checkpoint weight and optional bias in place.
         self.base_layer = base_layer
         self.base_layer.weight.requires_grad_(False)
         if self.base_layer.bias is not None:
@@ -61,6 +51,9 @@ class LoRALinear(nn.Module):
         self.scaling = float(alpha) / float(rank)
         self.dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
 
+        # Place adapter matrices on the same device and dtype as the wrapped weight.
+        # Initialize A with Kaiming uniform and B with zeros so initial predictions
+        # match the pretrained base model identically.
         w_dev = base_layer.weight.device
         w_dtype = base_layer.weight.dtype
         self.lora_A = nn.Parameter(torch.empty((rank, self.in_features), device=w_dev, dtype=w_dtype))
@@ -69,10 +62,12 @@ class LoRALinear(nn.Module):
 
     @property
     def weight(self) -> torch.Tensor:
+        """Expose underlying weight so custom callers can inspect shape or dtype directly."""
         return self.base_layer.weight
 
     @property
     def bias(self) -> torch.Tensor | None:
+        """Expose underlying optional bias parameter."""
         return self.base_layer.bias
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -82,7 +77,7 @@ class LoRALinear(nn.Module):
         return base_out + (delta * self.scaling).to(base_out.dtype)
 
     def merge(self) -> nn.Linear:
-        """Fold LoRA delta into the wrapped linear layer and return it."""
+        """Fold the learned low rank update into `base_layer.weight` in FP32 and unwrap."""
         with torch.no_grad():
             delta_w = (self.lora_B.float() @ self.lora_A.float()) * self.scaling
             self.base_layer.weight.add_(delta_w.to(self.base_layer.weight.dtype))
@@ -91,6 +86,8 @@ class LoRALinear(nn.Module):
 
 @dataclass
 class LoRASummary:
+    """Parameter statistics returned after attaching LoRA adapters."""
+
     adapted_layers: int
     trainable_params: int
     total_params: int
@@ -109,11 +106,13 @@ def apply_lora(
     target_suffixes: tuple[str, ...] = DEFAULT_LORA_TARGETS,
     freeze_base: bool = True,
 ) -> LoRASummary:
-    """Inject ``LoRALinear`` adapters into matching modules and freeze base weights."""
+    """Attach `LoRALinear` modules onto matching projections and freeze base weights."""
     if freeze_base:
         for param in model.parameters():
             param.requires_grad_(False)
 
+    # Collect target submodules first so mutating parent attributes never interferes
+    # with `model.named_modules()` iteration.
     adapted = 0
     replacements: list[tuple[nn.Module, str, LoRALinear]] = []
     for name, module in model.named_modules():
@@ -138,7 +137,7 @@ def apply_lora(
 
 
 def merge_lora(model: nn.Module) -> int:
-    """Merge all ``LoRALinear`` modules back into plain ``nn.Linear`` layers."""
+    """Fold every `LoRALinear` delta back into its underlying `nn.Linear` for inference."""
     merged = 0
     replacements: list[tuple[nn.Module, str, nn.Linear]] = []
     for name, module in model.named_modules():

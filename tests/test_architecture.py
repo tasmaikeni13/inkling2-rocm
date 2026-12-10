@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Unit tests for the configurable Inkling-2-Mini looped-MoE PyTorch architecture."""
+"""Unit tests for the configurable Inkling-2-Mini looped MoE PyTorch model."""
 
 from __future__ import annotations
 
@@ -25,6 +11,7 @@ from inkling2_rocm.model import Inkling2LoopForCausalLM
 
 
 def test_config_presets_and_validation() -> None:
+    """Confirm effective layer counts and block aligned loop boundary validation."""
     cfg_mini = get_preset_config("inkling2_mini")
     assert cfg_mini.num_hidden_layers == 24
     assert cfg_mini.loop_num_passes == 3
@@ -37,13 +24,14 @@ def test_config_presets_and_validation() -> None:
         Inkling2LoopConfig(
             num_hidden_layers=12,
             n_layers_per_attn_res_block=4,
-            loop_layer_index_start=3,  # not divisible by 4
+            loop_layer_index_start=3,  # Invalid because 3 is not divisible by block size 4
             loop_layer_index_end=8,
             loop_num_passes=2,
         )
 
 
 def test_sorted_vs_reference_moe_parity() -> None:
+    """Verify sorted, reference, and grouped_mm MoE routing produce identical outputs."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     cfg = get_preset_config("proxy_tiny", use_hip_kernels=False, moe_dispatch_mode="reference")
     torch.manual_seed(42)
@@ -60,7 +48,7 @@ def test_sorted_vs_reference_moe_parity() -> None:
         m_ref.config.moe_dispatch_mode = "sorted"
         logits_sorted = m_ref(x, attention_mask=attn_mask)["logits"]
         if torch.cuda.is_available() and hasattr(torch, "_grouped_mm"):
-            # Single MoE layer grouped_mm vs reference exactness check
+            # Verify batched _grouped_mm expert GEMMs against the sequential per expert loop.
             h = torch.randn(34, cfg.hidden_size, device=device, dtype=torch.bfloat16)
             _, w, idx = m_ref.model.layers[0].mlp.gate(h)
             m_ref.config.moe_dispatch_mode = "reference"
@@ -75,6 +63,7 @@ def test_sorted_vs_reference_moe_parity() -> None:
 
 @pytest.mark.parametrize("num_passes", [1, 2, 3, 4])
 def test_configurable_loop_passes_fwd_bwd(num_passes: int) -> None:
+    """Confirm cross pass message gates receive gradients strictly when num_passes exceeds 1."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     cfg = get_preset_config("proxy_tiny", loop_num_passes=num_passes, use_hip_kernels=False)
     model = Inkling2LoopForCausalLM(cfg).to(device=device)
@@ -87,7 +76,6 @@ def test_configurable_loop_passes_fwd_bwd(num_passes: int) -> None:
     assert torch.isfinite(loss)
     loss.backward()
 
-    # Check shared loop layers and message gates received gradients when num_passes > 1
     loop_layer = model.model.layers[cfg.loop_layer_index_start]
     assert loop_layer.self_attn.q_proj.linear.weight.grad is not None
     if num_passes > 1:
@@ -98,6 +86,7 @@ def test_configurable_loop_passes_fwd_bwd(num_passes: int) -> None:
 
 
 def test_loop_aware_checkpointing_gradient_parity() -> None:
+    """Confirm loop level activation checkpointing yields identical parameter gradients."""
     if not torch.cuda.is_available():
         pytest.skip("Requires GPU")
     cfg = get_preset_config("proxy_tiny", use_hip_kernels=False, loop_checkpointing=False)
@@ -117,6 +106,6 @@ def test_loop_aware_checkpointing_gradient_parity() -> None:
     loss2.backward()
 
     assert torch.allclose(loss1, loss2, atol=1e-4, rtol=1e-4)
-    for (n1, p1), (n2, p2) in zip(m1.named_parameters(), m2.named_parameters()):
+    for (n1, p1), (_, p2) in zip(m1.named_parameters(), m2.named_parameters()):
         if p1.grad is not None:
             assert torch.allclose(p1.grad, p2.grad, atol=1e-2, rtol=1e-2), f"Grad mismatch at {n1}"

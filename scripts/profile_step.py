@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Profile a realistic Inkling-2-Mini forward+backward training step on MI300X."""
+"""Profile a realistic forward and backward training step on MI300X (`gfx942`)."""
 
 from __future__ import annotations
 
@@ -27,11 +13,12 @@ from inkling2_rocm.model import Inkling2LoopForCausalLM
 
 
 def categorize_kernel(name: str) -> str:
+    """Group low level ROCm GPU kernel names into coarse functional categories."""
     low = name.lower()
     if "inkling_hip" in low or "sink_relbias" in low or "softcapped_swiglu" in low or "block_attn_res" in low or "short_conv1d" in low or "nvfp4" in low or "mxfp8" in low:
         return "Custom HIP (inkling_hip)"
     if "gemm" in low or "rocblas" in low or "hipblas" in low or "cijk" in low:
-        return "GEMM (rocBLAS/hipBLAS)"
+        return "GEMM (rocBLAS / hipBLAS)"
     if "triton" in low:
         return "Triton (torch.compile)"
     if "index_add" in low or "scatter" in low or "index_select" in low or "gather" in low or "sort" in low or "bincount" in low:
@@ -59,6 +46,7 @@ def run_profile(
     rocprof_only: bool,
     optimizer_name: str,
 ) -> None:
+    """Warm up and profile one training step, printing latency, VRAM, and kernel histograms."""
     if use_hip:
         from inkling2_rocm.kernels import enable_hip_kernels
 
@@ -94,12 +82,11 @@ def run_profile(
             optimizer.step()
         return out["loss"]
 
-    # Warmup
+    # Run warmup steps so hipblas, grouped_mm, and JIT kernels finish initialization before timing.
     for _ in range(3):
         step()
     torch.cuda.synchronize()
 
-    # Timing
     iters = 5
     t0 = time.perf_counter()
     for _ in range(iters):
@@ -113,6 +100,7 @@ def run_profile(
     )
     print(f"  Avg step (fwd+bwd+opt): {step_ms:.2f} ms | {tok_per_s:.0f} tok/s | Peak VRAM: {peak_gb:.2f} GB")
 
+    # Skip Python profiler overhead when invoked under external hardware tracing such as rocprofv3.
     if rocprof_only:
         return
 
@@ -125,10 +113,10 @@ def run_profile(
         torch.cuda.synchronize()
 
     events = prof.key_averages()
-    print("\n--- Top 25 GPU Kernels (by device time) ---")
+    print("\n=== Top 25 GPU Kernels (by device time) ===")
     print(events.table(sort_by="cuda_time_total", row_limit=25))
 
-    # Aggregate raw GPU kernels by exact name and by category
+    # Aggregate raw kernel launches both individually and by functional family.
     cat_us: dict[str, float] = {}
     cat_calls: dict[str, int] = {}
     kern_us: dict[str, float] = {}
@@ -146,13 +134,13 @@ def run_profile(
             total_gpu_us += dt
 
     if total_gpu_us > 0:
-        print("\n--- Top 25 Raw Device Kernels ---")
+        print("\n=== Top 25 Raw Device Kernels ===")
         for kname, us in sorted(kern_us.items(), key=lambda x: -x[1])[:25]:
             pct = 100.0 * us / total_gpu_us
             short = kname if len(kname) <= 78 else kname[:75] + "..."
             print(f"  {us/1000:7.2f} ms ({pct:4.1f}%) [{kern_calls[kname]:5d}x] {short}")
 
-        print("\n--- GPU Kernel Breakdown by Category ---")
+        print("\n=== GPU Kernel Breakdown by Category ===")
         for c, us in sorted(cat_us.items(), key=lambda x: -x[1]):
             pct = 100.0 * us / total_gpu_us
             print(f"  {c:<36s} : {us/1000:8.2f} ms ({pct:5.1f}%)  [{cat_calls[c]:5d} launches]")
@@ -160,7 +148,7 @@ def run_profile(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description="Profile a full Inkling-2-Mini training step")
     p.add_argument("--preset", default="inkling2_mini")
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--seq-len", type=int, default=512)

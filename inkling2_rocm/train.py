@@ -1,18 +1,4 @@
-# Copyright 2026 Tasmai Keni
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Training utilities: streaming FineWeb-Edu loader, MoE load-balance tracking, LR schedule."""
+"""Training helpers for streaming FineWeb datasets, MoE balancing, and scheduling."""
 
 from __future__ import annotations
 
@@ -24,7 +10,7 @@ import torch.nn as nn
 
 
 def cosine_lr_factor(step: int, warmup_steps: int, total_steps: int, min_ratio: float = 0.1) -> float:
-    """Cosine decay factor with linear warmup."""
+    """Return a multiplier in `[min_ratio, 1.0]` following linear warmup and cosine decay."""
     if step < warmup_steps:
         return float(step + 1) / float(max(1, warmup_steps))
     if total_steps <= warmup_steps:
@@ -35,7 +21,7 @@ def cosine_lr_factor(step: int, warmup_steps: int, total_steps: int, min_ratio: 
 
 
 def compute_moe_metrics(model: nn.Module) -> dict[str, float]:
-    """Compute per-step expert utilization and load-balance ratios across MoE layers."""
+    """Summarize active expert utilization and load balance ratios across MoE routers."""
     active_fracs: list[float] = []
     max_ratios: list[float] = []
     cvs: list[float] = []
@@ -60,7 +46,13 @@ def compute_moe_metrics(model: nn.Module) -> dict[str, float]:
 
 @torch.no_grad()
 def update_moe_load_balance_bias(model: nn.Module, update_rate: float = 1e-3) -> None:
-    """Auxiliary-loss-free DeepSeek/Inkling-2 router bias update after optimizer step."""
+    """Adjust `e_score_correction_bias` after an optimizer step without an auxiliary loss.
+
+    Experts receiving more tokens than the layer mean have their bias nudged down,
+    while underutilized experts receive a positive step of size `update_rate`.
+    Because bias adjustments act only during discrete expert selection, gradients to
+    gate weights remain clean.
+    """
     if update_rate <= 0.0:
         return
     for module in model.modules():
@@ -70,7 +62,6 @@ def update_moe_load_balance_bias(model: nn.Module, update_rate: float = 1e-3) ->
             continue
         c = counts.float()
         mean_c = c.mean()
-        # Penalize overloaded experts, boost underloaded ones
         gate.e_score_correction_bias.add_(update_rate * torch.sign(mean_c - c))
 
 
@@ -84,7 +75,13 @@ def stream_packed_batches(
     split: str = "train",
     max_vocab_id: int | None = None,
 ) -> Iterator[torch.Tensor]:
-    """Stream HF text dataset and yield dense packed ``(batch_size, seq_len + 1)`` token chunks."""
+    """Stream a Hugging Face text dataset into packed `(batch_size, seq_len + 1)` batches.
+
+    Documents are tokenized cleanly, separated by `eos_token_id`, and concatenated
+    into a rolling buffer so training steps never waste compute on padding tokens.
+    Each chunk has length `seq_len + 1` to align autoregressive inputs with next
+    token labels.
+    """
     from datasets import load_dataset
 
     ds = load_dataset(dataset_name, name=dataset_config, split=split, streaming=True)
@@ -119,7 +116,7 @@ def generate_greedy(
     max_new_tokens: int = 48,
     device: str | torch.device = "cuda:0",
 ) -> str:
-    """Simple causal greedy generator for before/after fine-tuning verification."""
+    """Run causal greedy decoding to inspect model completions during SFT evaluation."""
     was_training = model.training
     model.eval()
     ids = tokenizer.encode(prompt, return_tensors="pt").to(device)

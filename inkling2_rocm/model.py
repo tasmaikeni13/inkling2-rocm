@@ -146,15 +146,18 @@ class RelativePositionBias(nn.Module):
         )
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
+    def forward_logits(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        rel_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        rel_states = self.norm(rel_states, position_ids)
+        return (rel_states @ self.proj).transpose(1, 2)  # (B, H, Q, rel_extent)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         relative_distance: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> torch.Tensor:
-        rel_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
-        rel_states = self.norm(rel_states, position_ids)
-        rel_logits = (rel_states @ self.proj).transpose(1, 2)  # (B, H, Q, rel_extent)
+        rel_logits = self.forward_logits(hidden_states, position_ids)
         gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
         position_bias = rel_logits.gather(-1, gather_index)
         return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
@@ -170,9 +173,10 @@ def apply_mask_to_padding_states(hidden_states: torch.Tensor, conv_mask: torch.T
 class ShortConvolution(nn.Module):
     """Causal depthwise 1D convolution with residual scaling ``1 / sqrt(k + 1)``."""
 
-    def __init__(self, hidden_size: int, conv_kernel_size: int) -> None:
+    def __init__(self, hidden_size: int, conv_kernel_size: int, use_hip_kernels: bool = True) -> None:
         super().__init__()
         self.conv_kernel_size = conv_kernel_size
+        self.use_hip_kernels = use_hip_kernels
         self.conv1d = nn.Conv1d(
             in_channels=hidden_size,
             out_channels=hidden_size,
@@ -189,6 +193,14 @@ class ShortConvolution(nn.Module):
         dynamic_input: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            self.use_hip_kernels
+            and _HIP_OPS is not None
+            and hasattr(_HIP_OPS, "short_conv1d")
+            and hidden_states.is_cuda
+            and self.conv_kernel_size <= 8
+        ):
+            return _HIP_OPS.short_conv1d(hidden_states, self.conv1d.weight, conv_mask)
         input_dtype = hidden_states.dtype
         seq_len = hidden_states.shape[1]
         x = hidden_states.float()
@@ -283,7 +295,9 @@ class KeyValueProjection(nn.Module):
                 config.sconv_kernel_size,
             )
             if dynamic
-            else ShortConvolution(num_heads * head_dim, config.sconv_kernel_size).to(dtype=torch.float32)
+            else ShortConvolution(
+                num_heads * head_dim, config.sconv_kernel_size, use_hip_kernels=config.use_hip_kernels
+            ).to(dtype=torch.float32)
         )
         self.norm = (
             L2Clip(config.qk_l2_clip_threshold)
@@ -400,20 +414,29 @@ class Inkling2Attention(nn.Module):
         key_states = self.k_proj(k_in, conv_mask=conv_mask)
         value_states = self.v_proj(v_in, conv_mask=conv_mask)
 
-        position_bias = self.relative_position_bias(hidden_states, relative_distance, position_ids)
-        sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
-
-        if self.config.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "sink_relbias_attention"):
+        if (
+            self.config.use_hip_kernels
+            and _HIP_OPS is not None
+            and hasattr(_HIP_OPS, "sink_relbias_attention")
+            and query_states.is_cuda
+            and query_states.dtype == torch.bfloat16
+            and self.head_dim in (64, 128)
+        ):
+            rel_logits = self.relative_position_bias.forward_logits(hidden_states, position_ids)
+            sinks = self.sink_proj(hidden_states).transpose(1, 2)
             attn_output = _HIP_OPS.sink_relbias_attention(
                 query_states,
                 key_states,
                 value_states,
-                position_bias,
+                rel_logits,
                 sinks,
-                attention_mask,
+                conv_mask,
+                self.sliding_window,
                 self.scaling,
             )
         else:
+            position_bias = self.relative_position_bias(hidden_states, relative_distance, position_ids)
+            sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
             attn_output = sink_attention_forward(
                 query_states,
                 key_states,
@@ -446,6 +469,12 @@ class SoftcappedSwiGLU(nn.Module):
         self.gate_softcap_val = config.mlp_gate_softcap
         self.up_softcap_val = config.mlp_up_softcap
         self.use_hip_kernels = config.use_hip_kernels
+
+    def forward_fused(self, gate_up: torch.Tensor) -> torch.Tensor:
+        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "softcapped_swiglu_fused"):
+            return _HIP_OPS.softcapped_swiglu_fused(gate_up, self.gate_softcap_val, self.up_softcap_val)
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self.forward(gate, up)
 
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "softcapped_swiglu"):
@@ -502,8 +531,7 @@ class MoEExperts(nn.Module):
         return self.gate_up_proj, self.down_proj
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.act_fn(gate, up)
+        return self.act_fn.forward_fused(gate_up)
 
     def forward(
         self,
@@ -755,10 +783,10 @@ class Inkling2DecoderLayer(nn.Module):
 
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_convolution = ShortConvolution(
-            config.hidden_size, config.sconv_kernel_size
+            config.hidden_size, config.sconv_kernel_size, use_hip_kernels=config.use_hip_kernels
         ).to(dtype=torch.float32)
         self.post_mlp_convolution = ShortConvolution(
-            config.hidden_size, config.sconv_kernel_size
+            config.hidden_size, config.sconv_kernel_size, use_hip_kernels=config.use_hip_kernels
         ).to(dtype=torch.float32)
 
         if is_loop_layer:
@@ -972,9 +1000,23 @@ class Inkling2LoopTextModel(nn.Module):
         if position_ids is None:
             position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
 
-        mask_map, dist_map, conv_mask = build_masks_and_distances(
-            seq_len, device, inputs_embeds.dtype, self.config.sliding_window_size, attention_mask
+        use_fused_attn = (
+            self.config.use_hip_kernels
+            and _HIP_OPS is not None
+            and hasattr(_HIP_OPS, "sink_relbias_attention")
+            and inputs_embeds.is_cuda
+            and inputs_embeds.dtype == torch.bfloat16
+            and self.config.head_dim in (64, 128)
+            and self.config.swa_head_dim in (64, 128)
         )
+        if use_fused_attn:
+            conv_mask = attention_mask.bool() if attention_mask is not None else None
+            mask_map = {"full_attention": None, "sliding_attention": None}
+            dist_map = {"full_attention": None, "sliding_attention": None}
+        else:
+            mask_map, dist_map, conv_mask = build_masks_and_distances(
+                seq_len, device, inputs_embeds.dtype, self.config.sliding_window_size, attention_mask
+            )
 
         hidden_states = inputs_embeds
         block_states = inputs_embeds.new_zeros(batch_size, seq_len, 0, hidden_size)

@@ -92,6 +92,15 @@ def dequantize_nvfp4_experts(
             scale/amax tensors to ``out_dtype`` prior to dequantization.
     """
     device = weight_u8.device
+    hip_ops = get_hip_ops()
+    if (
+        not cast_scales_to_out_dtype
+        and out_dtype == torch.bfloat16
+        and weight_u8.is_cuda
+        and hip_ops is not None
+        and hasattr(hip_ops, "nvfp4_dequantize")
+    ):
+        return hip_ops.nvfp4_dequantize(weight_u8, scale_fp8, amax, denominator)
     num_experts, rows, packed_cols = weight_u8.shape
     cols = packed_cols * 2
     output = torch.empty((num_experts, rows, cols), dtype=out_dtype, device=device)
@@ -134,33 +143,41 @@ def dequantize_mxfp8_experts(
     return output
 
 
-def quantize_to_nvfp4(weight: torch.Tensor, group_size: int = 16) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def quantize_to_nvfp4(
+    weight: torch.Tensor, group_size: int = 16, chunk_experts: int = 16
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack a 3D expert tensor ``[E, R, C]`` into native NVFP4 representation.
 
     Returns ``(packed_u8, scale_fp8, amax, outer_scale_denominator)``.
     """
     assert weight.ndim == 3 and weight.shape[-1] % group_size == 0
     num_experts, rows, cols = weight.shape
-    w = weight.float()
-    # Global FP4 max = 6.0, FP8 E4M3 max = 448.0
-    amax = w.abs().amax(dim=(1, 2)).clamp(min=1e-12)
-    outer_denom = torch.tensor([6.0 * 448.0], dtype=torch.float32, device=weight.device)
-    expert_scale = (amax / outer_denom).view(num_experts, 1, 1)
+    device = weight.device
+    outer_denom = torch.tensor([6.0 * 448.0], dtype=torch.float32, device=device)
+    amax = torch.empty((num_experts,), dtype=torch.float32, device=device)
+    scale_fp8 = torch.empty((num_experts, rows, cols // group_size), dtype=torch.float8_e4m3fn, device=device)
+    packed = torch.empty((num_experts, rows, cols // 2), dtype=torch.uint8, device=device)
+    lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
 
-    w_blocks = w.view(num_experts, rows, cols // group_size, group_size)
-    block_amax = w_blocks.abs().amax(dim=-1).clamp(min=1e-12)
-    raw_bscale = (block_amax / (6.0 * expert_scale.view(num_experts, 1, 1))).clamp(max=448.0)
-    scale_fp8 = raw_bscale.to(torch.float8_e4m3fn)
-    bscale_f = scale_fp8.float().clamp(min=1e-12)
+    for start in range(0, num_experts, chunk_experts):
+        sl = slice(start, start + chunk_experts)
+        w = weight[sl].float()
+        c_amax = w.abs().amax(dim=(1, 2)).clamp(min=1e-12)
+        amax[sl] = c_amax
+        expert_scale = (c_amax / outer_denom).view(-1, 1, 1)
 
-    normalized = w_blocks / (expert_scale.view(num_experts, 1, 1, 1) * bscale_f.unsqueeze(-1))
-    # Nearest E2M1 codebook quantization
-    lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=weight.device)
-    dists = (normalized.unsqueeze(-1) - lut).abs()
-    codes = dists.argmin(dim=-1).to(torch.uint8)  # [E, R, C//16, 16]
-    codes_flat = codes.view(num_experts, rows, cols)
-    packed = (codes_flat[..., 0::2] & 0x0F) | ((codes_flat[..., 1::2] & 0x0F) << 4)
-    return packed.contiguous(), scale_fp8.contiguous(), amax.contiguous(), outer_denom
+        w_blocks = w.view(-1, rows, cols // group_size, group_size)
+        block_amax = w_blocks.abs().amax(dim=-1).clamp(min=1e-12)
+        raw_bscale = (block_amax / (6.0 * expert_scale)).clamp(max=448.0)
+        c_scale_fp8 = raw_bscale.to(torch.float8_e4m3fn)
+        scale_fp8[sl] = c_scale_fp8
+        bscale_f = c_scale_fp8.float().clamp(min=1e-12)
+
+        normalized = w_blocks / (expert_scale.unsqueeze(-1) * bscale_f.unsqueeze(-1))
+        codes = (normalized.unsqueeze(-1) - lut).abs().argmin(dim=-1).to(torch.uint8)
+        codes_flat = codes.view(-1, rows, cols)
+        packed[sl] = (codes_flat[..., 0::2] & 0x0F) | ((codes_flat[..., 1::2] & 0x0F) << 4)
+    return packed, scale_fp8, amax, outer_denom
 
 
 def nvfp4_fake_quant_ste(weight: torch.Tensor) -> torch.Tensor:
@@ -176,6 +193,9 @@ def nvfp4_fake_quant_ste(weight: torch.Tensor) -> torch.Tensor:
 
 def mxfp8_fake_quant_ste(weight: torch.Tensor, group_size: int = 32) -> torch.Tensor:
     """Differentiable Straight-Through Estimator (STE) for MXFP8 expert weights."""
+    hip_ops = get_hip_ops()
+    if hip_ops is not None and hasattr(hip_ops, "mxfp8_ste_fake_quant") and weight.is_cuda and group_size == 32:
+        return hip_ops.mxfp8_ste_fake_quant(weight)
     with torch.no_grad():
         num_experts, rows, cols = weight.shape
         w = weight.float().view(num_experts, rows, cols // group_size, group_size)

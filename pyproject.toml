@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkling2-rocm"
+version = "0.1.0"
+description = "Zero-Megatron PyTorch and custom AMD ROCm/HIP (gfx942) training ecosystem for Inkling-2-Mini looped-MoE"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Tasmai Keni" }]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.6",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.25",
+    "einops>=0.7",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "transformers>=5.28.0.dev0",
+    "datasets>=3.0",
+    "tiktoken>=0.8",
+    "matplotlib>=3.8",
+    "ninja>=1.11",
+    "accelerate>=1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["inkling2_rocm*"]

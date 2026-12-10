@@ -1,0 +1,55 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.o
+*.a
+*.dylib
+*.dll
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Weights, checkpoints, datasets, caches, tokens
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.parquet
+*.arrow
+*.jsonl
+*.tar
+*.tar.gz
+*.zip
+checkpoints/
+weights/
+data/
+runs/
+outputs/
+hf_cache/
+.token*
+token*
+*token*.md
+*token*.txt
+
+# Profiler traces (large)
+*.json.gz
+*.pftrace
+*.db
+traces/
+rocprof_out/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

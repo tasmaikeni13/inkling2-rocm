@@ -1,0 +1,1163 @@
+# Copyright 2026 Tasmai Keni
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Zero-Megatron pure-PyTorch implementation of Inkling-2-Mini looped-MoE."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+from .config import Inkling2LoopConfig
+
+
+# Optional runtime hooks populated when HIP kernels are enabled and compiled.
+_HIP_OPS: Any = None
+
+
+def set_hip_ops(ops: Any) -> None:
+    """Register or clear compiled HIP kernel dispatchers."""
+    global _HIP_OPS
+    _HIP_OPS = ops
+
+
+def get_hip_ops() -> Any:
+    return _HIP_OPS
+
+
+class RMSNorm(nn.Module):
+    """Weighted RMSNorm computing variance in FP32."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        variance = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.variance_epsilon)
+        return (self.weight * x).to(input_dtype)
+
+
+class UnweightedRMSNorm(nn.Module):
+    """Parameter-free RMSNorm computing variance in FP32."""
+
+    def __init__(self, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.variance_epsilon)
+        return x.to(input_dtype)
+
+
+class L2Clip(nn.Module):
+    """Scales each last-dim vector down to ``threshold`` if its L2 norm exceeds it."""
+
+    def __init__(self, threshold: float) -> None:
+        super().__init__()
+        self.threshold = threshold
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+        return (x * (self.threshold / (norm + 1e-6)).clamp(max=1.0)).to(input_dtype)
+
+
+class ScaledL2Clip(nn.Module):
+    """Per-head learned scaling followed by L2 norm clipping."""
+
+    def __init__(self, num_heads: int, head_dim: int, threshold: float) -> None:
+        super().__init__()
+        self.threshold = threshold
+        self.scale = nn.Parameter(torch.ones(num_heads, head_dim))
+
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.float() * self.scale.float()
+        norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+        return (x * (self.threshold / (norm + 1e-6)).clamp(max=1.0)).to(input_dtype)
+
+
+class LogScale(nn.Module):
+    """Logarithmic position scaling ``1 + alpha * log(max((pos + 1) / n_floor, 1))``."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.log_scaling_alpha = config.log_scaling_alpha
+        self.log_scaling_n_floor = config.log_scaling_n_floor
+
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        scale = 1.0 + self.log_scaling_alpha * torch.log(
+            ((position_ids + 1).float() / self.log_scaling_n_floor).clamp(min=1.0)
+        )
+        return (hidden_states.float() * scale[..., None, None]).to(input_dtype)
+
+
+class LogScaledL2Clip(nn.Module):
+    """``ScaledL2Clip`` followed by ``LogScale``."""
+
+    def __init__(self, config: Inkling2LoopConfig, num_heads: int, head_dim: int, threshold: float) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(num_heads, head_dim))
+        self.l2_clip = L2Clip(threshold)
+        self.log_scale = LogScale(config)
+
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = self.l2_clip(hidden_states.float() * self.scale.float()).to(input_dtype)
+        return self.log_scale(x, position_ids)
+
+
+class RelativePositionBias(nn.Module):
+    """Hidden-state-conditioned relative position bias without RoPE."""
+
+    def __init__(self, config: Inkling2LoopConfig, num_heads: int, rel_extent: int, log_scaling: bool) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.rel_extent = rel_extent
+        self.linear = nn.Linear(config.hidden_size, num_heads * config.d_rel, bias=False)
+        self.norm = (
+            LogScaledL2Clip(config, num_heads, config.d_rel, config.rel_l2_clip_threshold)
+            if log_scaling
+            else ScaledL2Clip(num_heads, config.d_rel, config.rel_l2_clip_threshold)
+        )
+        self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        relative_distance: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        rel_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        rel_states = self.norm(rel_states, position_ids)
+        rel_logits = (rel_states @ self.proj).transpose(1, 2)  # (B, H, Q, rel_extent)
+        gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
+        position_bias = rel_logits.gather(-1, gather_index)
+        return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
+
+
+def apply_mask_to_padding_states(hidden_states: torch.Tensor, conv_mask: torch.Tensor | None) -> torch.Tensor:
+    if conv_mask is None:
+        return hidden_states
+    dtype = hidden_states.dtype
+    return (hidden_states * conv_mask[:, :, None]).to(dtype)
+
+
+class ShortConvolution(nn.Module):
+    """Causal depthwise 1D convolution with residual scaling ``1 / sqrt(k + 1)``."""
+
+    def __init__(self, hidden_size: int, conv_kernel_size: int) -> None:
+        super().__init__()
+        self.conv_kernel_size = conv_kernel_size
+        self.conv1d = nn.Conv1d(
+            in_channels=hidden_size,
+            out_channels=hidden_size,
+            kernel_size=conv_kernel_size,
+            groups=hidden_size,
+            padding=conv_kernel_size - 1,
+            bias=False,
+        )
+        self.inv_scale = 1.0 / math.sqrt(conv_kernel_size + 1)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        dynamic_input: torch.Tensor | None = None,
+        conv_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        seq_len = hidden_states.shape[1]
+        x = hidden_states.float()
+        residual = x
+        x = apply_mask_to_padding_states(x, conv_mask).transpose(1, 2)
+        weight = self.conv1d.weight.squeeze(1).float()
+        out = F.conv1d(
+            x,
+            weight.unsqueeze(1),
+            bias=None,
+            padding=self.conv_kernel_size - 1,
+            groups=x.shape[1],
+        )[:, :, :seq_len]
+        out = out.transpose(1, 2)
+        return ((out + residual) * self.inv_scale).to(input_dtype)
+
+
+class DynamicShortConvolution(nn.Module):
+    """Input-conditioned causal short convolution used on full-attention K and V."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        input_size: int,
+        num_heads: int,
+        conv_kernel_size: int,
+    ) -> None:
+        super().__init__()
+        self.conv_kernel_size = conv_kernel_size
+        self.num_heads = num_heads
+        self.static_weight = nn.Parameter(torch.zeros(conv_kernel_size, hidden_size))
+        self.weight_proj = nn.Linear(input_size, num_heads * conv_kernel_size, bias=False)
+        self.inv_scale = 1.0 / math.sqrt(2 * conv_kernel_size + 1)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        dynamic_input: torch.Tensor,
+        conv_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        batch_size, seq_len, channels = hidden_states.shape
+        k = self.conv_kernel_size
+        dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, k)
+
+        x = hidden_states.float()
+        residual = x
+        x = apply_mask_to_padding_states(x, conv_mask).transpose(1, 2)  # (B, C, S)
+
+        weights = self.static_weight.float().T.view(self.num_heads, -1, k) + dynamic_weights.float().unsqueeze(-2)
+        context = F.pad(x, (k - 1, 0))[..., -(seq_len + k - 1) :]
+        windows = context.unfold(-1, k, 1).flip(-1).transpose(1, 2)  # (B, S, C, k)
+        windows = windows.reshape(*weights.shape)
+        conv_out = (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+        return ((conv_out + residual) * self.inv_scale).to(input_dtype)
+
+
+class QueryProjection(nn.Module):
+    def __init__(self, config: Inkling2LoopConfig, num_heads: int, head_dim: int, log_scaling: bool) -> None:
+        super().__init__()
+        self.head_dim = head_dim
+        self.linear = nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
+        self.norm = (
+            LogScaledL2Clip(config, num_heads, head_dim, config.qk_l2_clip_threshold)
+            if log_scaling
+            else ScaledL2Clip(num_heads, head_dim, config.qk_l2_clip_threshold)
+        )
+
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        states = self.linear(hidden_states)
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        return self.norm(states, position_ids).transpose(1, 2)
+
+
+class KeyValueProjection(nn.Module):
+    def __init__(
+        self,
+        config: Inkling2LoopConfig,
+        num_heads: int,
+        head_dim: int,
+        is_key: bool,
+        dynamic: bool = False,
+    ) -> None:
+        super().__init__()
+        self.head_dim = head_dim
+        self.linear = nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
+        self.sconv = (
+            DynamicShortConvolution(
+                num_heads * head_dim,
+                config.hidden_size,
+                num_heads,
+                config.sconv_kernel_size,
+            )
+            if dynamic
+            else ShortConvolution(num_heads * head_dim, config.sconv_kernel_size).to(dtype=torch.float32)
+        )
+        self.norm = (
+            L2Clip(config.qk_l2_clip_threshold)
+            if is_key
+            else UnweightedRMSNorm(eps=config.rms_norm_eps)
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        conv_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        states = self.linear(hidden_states)
+        states = self.sconv(states, hidden_states, conv_mask=conv_mask)
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        return self.norm(states).transpose(1, 2)
+
+
+class GatedOutputProjection(nn.Module):
+    def __init__(self, config: Inkling2LoopConfig, num_heads: int, head_dim: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
+        self.linear = nn.Linear(num_heads * head_dim, config.hidden_size, bias=False)
+
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate = torch.sigmoid(self.gate_proj(hidden_states).float())
+        attn_output = (attn_output.float() * gate).to(attn_output.dtype)
+        return self.linear(attn_output)
+
+
+def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    batch, num_kv_heads, slen, head_dim = hidden_states.shape
+    if n_rep == 1:
+        return hidden_states
+    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_kv_heads, n_rep, slen, head_dim)
+    return hidden_states.reshape(batch, num_kv_heads * n_rep, slen, head_dim)
+
+
+def sink_attention_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    num_key_value_groups: int,
+    scaling: float,
+    attention_mask: torch.Tensor | None = None,
+    position_bias: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    key_states = repeat_kv(key, num_key_value_groups)
+    value_states = repeat_kv(value, num_key_value_groups)
+
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if position_bias is not None:
+        attn_weights = attn_weights + position_bias
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    if sinks is not None:
+        combined_logits = torch.cat([attn_weights, sinks], dim=-1).float()
+        attn_probs = F.softmax(combined_logits, dim=-1)[..., :-1].to(query.dtype)
+    else:
+        attn_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+
+    attn_output = torch.matmul(attn_probs, value_states)
+    return attn_output.transpose(1, 2).contiguous()
+
+
+class Inkling2Attention(nn.Module):
+    """Hybrid sliding-window or full causal attention with sinks and conditioned relative bias."""
+
+    def __init__(self, config: Inkling2LoopConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.is_sliding = config.layer_types[layer_idx] == "hybrid_sliding"
+        self.head_dim = config.swa_head_dim if self.is_sliding else config.head_dim
+        self.num_heads = config.swa_num_attention_heads if self.is_sliding else config.num_attention_heads
+        self.num_key_value_heads = (
+            config.swa_num_key_value_heads if self.is_sliding else config.num_key_value_heads
+        )
+        self.num_key_value_groups = self.num_heads // self.num_key_value_heads
+        self.sliding_window = config.sliding_window_size if self.is_sliding else None
+        self.rel_extent = config.sliding_window_size if self.is_sliding else config.rel_extent
+        self.scaling = self.head_dim**-0.5
+
+        self.q_proj = QueryProjection(config, self.num_heads, self.head_dim, log_scaling=not self.is_sliding)
+        self.k_proj = KeyValueProjection(
+            config, self.num_key_value_heads, self.head_dim, is_key=True, dynamic=not self.is_sliding
+        )
+        self.v_proj = KeyValueProjection(
+            config, self.num_key_value_heads, self.head_dim, is_key=False, dynamic=not self.is_sliding
+        )
+        self.o_proj = GatedOutputProjection(config, self.num_heads, self.head_dim)
+        self.sink_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
+        self.relative_position_bias = RelativePositionBias(
+            config, self.num_heads, self.rel_extent, log_scaling=not self.is_sliding
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        relative_distance: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        conv_mask: torch.Tensor | None = None,
+        key_hidden_states: torch.Tensor | None = None,
+        value_hidden_states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        k_in = hidden_states if key_hidden_states is None else key_hidden_states
+        v_in = hidden_states if value_hidden_states is None else value_hidden_states
+        input_shape = hidden_states.shape[:-1]
+
+        query_states = self.q_proj(hidden_states, position_ids)
+        key_states = self.k_proj(k_in, conv_mask=conv_mask)
+        value_states = self.v_proj(v_in, conv_mask=conv_mask)
+
+        position_bias = self.relative_position_bias(hidden_states, relative_distance, position_ids)
+        sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+
+        if self.config.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "sink_relbias_attention"):
+            attn_output = _HIP_OPS.sink_relbias_attention(
+                query_states,
+                key_states,
+                value_states,
+                position_bias,
+                sinks,
+                attention_mask,
+                self.scaling,
+            )
+        else:
+            attn_output = sink_attention_forward(
+                query_states,
+                key_states,
+                value_states,
+                self.num_key_value_groups,
+                self.scaling,
+                attention_mask=attention_mask,
+                position_bias=position_bias,
+                sinks=sinks,
+            )
+
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output, hidden_states)
+
+
+class Softcap(nn.Module):
+    def __init__(self, softcap: float) -> None:
+        super().__init__()
+        self.softcap = softcap
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(x / self.softcap) * self.softcap
+
+
+class SoftcappedSwiGLU(nn.Module):
+    """Softcapped SwiGLU activation computed in FP32."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.gate_softcap_val = config.mlp_gate_softcap
+        self.up_softcap_val = config.mlp_up_softcap
+        self.use_hip_kernels = config.use_hip_kernels
+
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "softcapped_swiglu"):
+            return _HIP_OPS.softcapped_swiglu(gate, up, self.gate_softcap_val, self.up_softcap_val)
+        input_dtype = gate.dtype
+        g = gate.float()
+        u = up.float()
+        g_cap = torch.tanh(g / self.gate_softcap_val) * self.gate_softcap_val
+        u_cap = torch.tanh(u / self.up_softcap_val) * self.up_softcap_val
+        return (g_cap * torch.sigmoid(g) * u_cap).to(input_dtype)
+
+
+class TopKRouter(nn.Module):
+    """Auxiliary-loss-free sigmoid top-k router executed in FP32."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.num_experts = config.n_routed_experts
+        self.hidden_dim = config.hidden_size
+        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, dtype=torch.float32))
+        self.routed_scaling_factor = config.route_scale
+        self.register_buffer(
+            "e_score_correction_bias",
+            torch.zeros(self.num_experts, dtype=torch.float32),
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        flat = hidden_states.float().reshape(-1, self.hidden_dim)
+        logits = F.linear(flat, self.weight)
+        scores = torch.sigmoid(logits)
+        indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
+        weights = scores.gather(1, indices)
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        return logits, weights * self.routed_scaling_factor, indices
+
+
+class MoEExperts(nn.Module):
+    """Routed SwiGLU expert bank supporting reference and sorted token dispatch."""
+
+    def __init__(self, config: Inkling2LoopConfig, layer_idx: int = 0) -> None:
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.num_experts = config.n_routed_experts
+        self.hidden_dim = config.hidden_size
+        self.intermediate_dim = config.moe_intermediate_size
+        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.act_fn = SoftcappedSwiGLU(config)
+
+    def _get_effective_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        # Hook point for QAT/STE fake-quant or native low-bit dequant wrappers.
+        return self.gate_up_proj, self.down_proj
+
+    def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self.act_fn(gate, up)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        gate_up_w, down_w = self._get_effective_weights()
+        mode = self.config.moe_dispatch_mode
+        if mode == "reference":
+            return self._forward_reference(hidden_states, top_k_index, top_k_weights, gate_up_w, down_w)
+        if mode == "grouped_mm" and hidden_states.is_cuda and hasattr(torch, "_grouped_mm"):
+            return self._forward_grouped_mm(hidden_states, top_k_index, top_k_weights, gate_up_w, down_w)
+        return self._forward_sorted(hidden_states, top_k_index, top_k_weights, gate_up_w, down_w)
+
+    def _forward_grouped_mm(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        gate_up_w: torch.Tensor,
+        down_w: torch.Tensor,
+    ) -> torch.Tensor:
+        num_tokens, top_k = top_k_index.shape
+        expert_ids = top_k_index.reshape(-1)
+        expert_ids_g, perm = torch.sort(expert_ids)
+        token_idx = torch.div(perm, top_k, rounding_mode="floor")
+        selected_x = hidden_states.index_select(0, token_idx)
+
+        tokens_per_expert = torch.histc(
+            expert_ids_g.int(), bins=self.num_experts, min=0, max=self.num_experts - 1
+        )
+        offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+
+        # Ensure contiguous non-zero-stride grad_output reaches _grouped_mm backward on ROCm.
+        if selected_x.dtype != gate_up_w.dtype:
+            selected_x = selected_x.to(gate_up_w.dtype)
+        gate_up = torch._grouped_mm(selected_x, gate_up_w.transpose(-2, -1), offs=offsets)
+        act = self._apply_gate(gate_up)
+        if act.dtype != down_w.dtype:
+            act = act.to(down_w.dtype)
+        down_out = torch._grouped_mm(act, down_w.transpose(-2, -1), offs=offsets)
+
+        unsorted = torch.empty_like(down_out)
+        unsorted.index_copy_(0, perm, down_out)
+        weighted = unsorted.view(num_tokens, top_k, self.hidden_dim).float() * top_k_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(hidden_states.dtype)
+
+    def _forward_reference(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        gate_up_w: torch.Tensor,
+        down_w: torch.Tensor,
+    ) -> torch.Tensor:
+        final_hidden_states = torch.zeros_like(hidden_states, dtype=torch.float32)
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
+            e = int(expert_idx[0].item())
+            if e == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[e])
+            current_state = hidden_states[token_idx]
+            current_hidden = self._apply_gate(F.linear(current_state, gate_up_w[e]))
+            current_hidden = F.linear(current_hidden, down_w[e])
+            current_hidden = current_hidden * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden.float())
+
+        return final_hidden_states.to(hidden_states.dtype)
+
+    def _forward_sorted(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        gate_up_w: torch.Tensor,
+        down_w: torch.Tensor,
+    ) -> torch.Tensor:
+        num_tokens, top_k = top_k_index.shape
+        flat_experts = top_k_index.reshape(-1)
+        flat_weights = top_k_weights.reshape(-1)
+
+        with torch.no_grad():
+            perm = torch.argsort(flat_experts, stable=True)
+            sorted_experts = flat_experts[perm]
+            counts = torch.bincount(sorted_experts, minlength=self.num_experts)
+            counts_cpu = counts.tolist()
+            token_indices = torch.div(perm, top_k, rounding_mode="floor")
+
+        sorted_x = hidden_states.index_select(0, token_indices)
+        sorted_w = flat_weights.index_select(0, perm)
+
+        outputs = []
+        offset = 0
+        for e, cnt in enumerate(counts_cpu):
+            if cnt == 0:
+                continue
+            x_e = sorted_x[offset : offset + cnt]
+            offset += cnt
+            h_e = self._apply_gate(F.linear(x_e, gate_up_w[e]))
+            outputs.append(F.linear(h_e, down_w[e]))
+
+        if not outputs:
+            return torch.zeros_like(hidden_states)
+
+        cat_out = torch.cat(outputs, dim=0)
+        unsorted = torch.empty_like(cat_out)
+        unsorted.index_copy_(0, perm, cat_out)
+        weighted = unsorted.view(num_tokens, top_k, self.hidden_dim).float() * top_k_weights.float().unsqueeze(-1)
+        return weighted.sum(dim=1).to(hidden_states.dtype)
+
+
+class SparseMoeBlock(nn.Module):
+    def __init__(self, config: Inkling2LoopConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.experts = MoEExperts(config, layer_idx=layer_idx)
+        self.gate = TopKRouter(config)
+        self.last_expert_counts: torch.Tensor | None = None
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len, hidden_dim = hidden_states.shape
+        flat = hidden_states.view(-1, hidden_dim)
+        _, routing_weights, selected_experts = self.gate(flat)
+        with torch.no_grad():
+            self.last_expert_counts = torch.bincount(
+                selected_experts.reshape(-1), minlength=self.gate.num_experts
+            )
+        out = self.experts(flat, selected_experts, routing_weights)
+        return out.reshape(batch_size, seq_len, hidden_dim)
+
+
+def _attn_res_pytorch(
+    block_states: torch.Tensor,
+    partial_state: torch.Tensor,
+    query: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    stacked = torch.cat([block_states, partial_state.unsqueeze(-2)], dim=-2).float()
+    normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+    hidden_size = normed.shape[-1]
+    q = query.float().view(-1, hidden_size).expand(*normed.shape[:-2], -1, -1)
+    scores = torch.matmul(q, normed.transpose(-2, -1)) * (hidden_size**-0.5)
+    weights = F.softmax(scores, dim=-1, dtype=torch.float32)
+    return torch.matmul(weights, normed)
+
+
+class BlockAttentionResidual(nn.Module):
+    """Block Attention Residual (AttnRes) aggregating normalized depth states in FP32."""
+
+    def __init__(self, config: Inkling2LoopConfig, num_queries: int = 1) -> None:
+        super().__init__()
+        shape = (config.hidden_size,) if num_queries == 1 else (num_queries, config.hidden_size)
+        self.query = nn.Parameter(torch.zeros(*shape, dtype=torch.float32))
+        self.norm = UnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.eps = config.rms_norm_eps
+        self.num_queries = num_queries
+        self.use_hip_kernels = config.use_hip_kernels
+
+    def forward(self, block_states: torch.Tensor, partial_block_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "block_attn_res"):
+            q_2d = self.query.view(self.num_queries, -1)
+            out = _HIP_OPS.block_attn_res(block_states, partial_block_states, q_2d, self.eps)
+            return out.unbind(-2)
+        out = _attn_res_pytorch(block_states, partial_block_states, self.query, self.eps)
+        return out.unbind(-2)
+
+
+class MessageAttentionResidual(nn.Module):
+    """Cross-pass Attention Residual retrieving (Q, K, V, MLP) messages from previous loop pass."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        shape = (config.num_loop_layers, 4, config.hidden_size)
+        self.query = nn.Parameter(torch.zeros(*shape, dtype=torch.float32))
+        self.norm = UnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.eps = config.rms_norm_eps
+        self.use_hip_kernels = config.use_hip_kernels
+
+    def forward(
+        self,
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor,
+        loop_layer_idx: int,
+    ) -> torch.Tensor:
+        q = self.query[loop_layer_idx]
+        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "block_attn_res"):
+            return _HIP_OPS.block_attn_res(block_states, partial_block_states, q, self.eps)
+        return _attn_res_pytorch(block_states, partial_block_states, q, self.eps)
+
+
+class MessageGate(nn.Module):
+    """Gated cross-pass injection: ``(1 - tanh(f)) * h + tanh(m) * message``."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.norm = UnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.eps = config.rms_norm_eps
+        self.down_proj = nn.Linear(2 * config.hidden_size, config.loop_gate_rank, bias=False)
+        self.forget_gate_proj = nn.Linear(config.loop_gate_rank, config.hidden_size, bias=False, dtype=torch.float32)
+        self.message_gate_proj = nn.Linear(config.loop_gate_rank, config.hidden_size, bias=False, dtype=torch.float32)
+        self.use_hip_kernels = config.use_hip_kernels
+
+    def forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "fused_message_gate"):
+            return _HIP_OPS.fused_message_gate(
+                hidden_states,
+                message,
+                self.down_proj.weight,
+                self.forget_gate_proj.weight,
+                self.message_gate_proj.weight,
+                self.eps,
+            )
+        h = hidden_states.float()
+        m = message.float()
+        gate_in = torch.cat([self.norm(h), self.norm(m)], dim=-1)
+        bottleneck = self.down_proj(gate_in.to(self.down_proj.weight.dtype)).float()
+        forget_gate = torch.tanh(self.forget_gate_proj(bottleneck))
+        message_gate = torch.tanh(self.message_gate_proj(bottleneck))
+        return (1.0 - forget_gate) * h + message_gate * m
+
+
+class Inkling2DecoderLayer(nn.Module):
+    """Unified sliding/full + looped/non-looped Inkling-2-Mini decoder layer."""
+
+    def __init__(self, config: Inkling2LoopConfig, layer_idx: int, is_loop_layer: bool) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.is_sliding = config.layer_types[layer_idx] == "hybrid_sliding"
+        self.attention_type = "sliding_attention" if self.is_sliding else "full_attention"
+        self.is_loop_layer = is_loop_layer
+        self.is_block_boundary = (layer_idx % config.n_layers_per_attn_res_block) == 0
+
+        num_attn_queries = 1 if self.is_sliding else 3
+        self.attention_input = BlockAttentionResidual(config, num_queries=num_attn_queries) if layer_idx > 0 else None
+        self.mlp_input = BlockAttentionResidual(config, num_queries=1)
+        self.self_attn = Inkling2Attention(config, layer_idx)
+        self.mlp = SparseMoeBlock(config, layer_idx=layer_idx)
+
+        if self.is_sliding:
+            self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        else:
+            self.q_input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+            self.k_input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+            self.v_input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_convolution = ShortConvolution(
+            config.hidden_size, config.sconv_kernel_size
+        ).to(dtype=torch.float32)
+        self.post_mlp_convolution = ShortConvolution(
+            config.hidden_size, config.sconv_kernel_size
+        ).to(dtype=torch.float32)
+
+        if is_loop_layer:
+            self.q_message_gate = MessageGate(config)
+            self.k_message_gate = MessageGate(config)
+            self.v_message_gate = MessageGate(config)
+            self.mlp_message_gate = MessageGate(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        block_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        relative_distance: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        conv_mask: torch.Tensor | None = None,
+        messages: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dtype = hidden_states.dtype
+        block_residual = hidden_states
+
+        if self.is_sliding:
+            if self.attention_input is not None:
+                hidden_states = self.attention_input(block_states, hidden_states)[0]
+            if messages is None:
+                q_h = k_h = v_h = self.input_layernorm(hidden_states).to(dtype)
+            else:
+                q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+                q_h = self.input_layernorm(self.q_message_gate(hidden_states, q_msg)).to(dtype)
+                k_h = self.input_layernorm(self.k_message_gate(hidden_states, k_msg)).to(dtype)
+                v_h = self.input_layernorm(self.v_message_gate(hidden_states, v_msg)).to(dtype)
+        else:
+            if self.attention_input is None:
+                q_h = k_h = v_h = hidden_states
+            else:
+                q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
+            if messages is not None:
+                q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+                q_h = self.q_message_gate(q_h, q_msg)
+                k_h = self.k_message_gate(k_h, k_msg)
+                v_h = self.v_message_gate(v_h, v_msg)
+            q_h = self.q_input_layernorm(q_h).to(dtype)
+            k_h = self.k_input_layernorm(k_h).to(dtype)
+            v_h = self.v_input_layernorm(v_h).to(dtype)
+
+        attn_out = self.self_attn(
+            q_h,
+            position_ids=position_ids,
+            relative_distance=relative_distance,
+            attention_mask=attention_mask,
+            conv_mask=conv_mask,
+            key_hidden_states=k_h,
+            value_hidden_states=v_h,
+        )
+        hidden_states = self.post_attention_convolution(attn_out, conv_mask=conv_mask)
+
+        residual = hidden_states = hidden_states.float()
+        if self.is_block_boundary:
+            block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        else:
+            residual = hidden_states = block_residual.float() + hidden_states
+
+        hidden_states = self.mlp_input(block_states, hidden_states)[0]
+        if messages is not None:
+            hidden_states = self.mlp_message_gate(hidden_states, mlp_msg)
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+        hidden_states = self.post_mlp_convolution(hidden_states, conv_mask=conv_mask)
+        return (residual + hidden_states).to(dtype)
+
+
+class NormedEmbedding(nn.Embedding):
+    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int | None, eps: float) -> None:
+        super().__init__(num_embeddings, embedding_dim, padding_idx=padding_idx)
+        self.embed_norm = RMSNorm(embedding_dim, eps=eps)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_norm(super().forward(input_ids))
+
+
+def build_masks_and_distances(
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    sliding_window_size: int,
+    attention_mask: torch.Tensor | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor | None]:
+    pos = torch.arange(seq_len, device=device)
+    rel_dist = pos[:, None] - pos[None, :]  # (Q, K)
+    neg_inf = torch.finfo(dtype).min
+
+    causal_ok = rel_dist >= 0
+    sliding_ok = causal_ok & (rel_dist < sliding_window_size)
+
+    if attention_mask is not None:
+        pad_ok = attention_mask.bool()[:, None, None, :]  # (B, 1, 1, K)
+        full_ok = causal_ok[None, None, :, :] & pad_ok
+        sw_ok = sliding_ok[None, None, :, :] & pad_ok
+        conv_mask = attention_mask.bool()
+    else:
+        full_ok = causal_ok[None, None, :, :]
+        sw_ok = sliding_ok[None, None, :, :]
+        conv_mask = None
+
+    full_mask = torch.where(full_ok, 0.0, neg_inf).to(dtype)
+    sliding_mask = torch.where(sw_ok, 0.0, neg_inf).to(dtype)
+    mask_map = {"full_attention": full_mask, "sliding_attention": sliding_mask}
+    dist_map = {"full_attention": rel_dist, "sliding_attention": rel_dist}
+    return mask_map, dist_map, conv_mask
+
+
+class Inkling2LoopTextModel(nn.Module):
+    """Inkling-2-Mini looped-MoE text decoder without vision or Megatron dependencies."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.embed_tokens = NormedEmbedding(
+            config.vocab_size, config.hidden_size, config.pad_token_id, config.rms_norm_eps
+        )
+        self.layers = nn.ModuleList(
+            [
+                Inkling2DecoderLayer(
+                    config,
+                    layer_idx=i,
+                    is_loop_layer=(config.loop_layer_index_start <= i < config.loop_layer_index_end),
+                )
+                for i in range(config.num_hidden_layers)
+            ]
+        )
+        self.message_input = MessageAttentionResidual(config)
+        self.final_input = BlockAttentionResidual(config, num_queries=1)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def _run_layer(
+        self,
+        layer: Inkling2DecoderLayer,
+        hidden_states: torch.Tensor,
+        block_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        relative_distance: torch.Tensor,
+        attention_mask: torch.Tensor,
+        conv_mask: torch.Tensor | None,
+        messages: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if self.config.layer_checkpointing and self.training:
+            return torch_checkpoint(
+                layer,
+                hidden_states,
+                block_states,
+                position_ids,
+                relative_distance,
+                attention_mask,
+                conv_mask,
+                messages,
+                use_reentrant=False,
+            )
+        return layer(
+            hidden_states,
+            block_states,
+            position_ids=position_ids,
+            relative_distance=relative_distance,
+            attention_mask=attention_mask,
+            conv_mask=conv_mask,
+            messages=messages,
+        )
+
+    def _run_loop_pass(
+        self,
+        hidden_states: torch.Tensor,
+        block_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        mask_map: dict[str, torch.Tensor],
+        dist_map: dict[str, torch.Tensor],
+        conv_mask: torch.Tensor | None,
+        previous_block_states: torch.Tensor | None,
+        previous_hidden_states: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        loop_start = self.config.loop_layer_index_start
+        loop_end = self.config.loop_layer_index_end
+        for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
+            messages = (
+                self.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
+                if previous_block_states is not None
+                else None
+            )
+            new_hidden = self._run_layer(
+                layer,
+                hidden_states,
+                block_states,
+                position_ids,
+                dist_map[layer.attention_type],
+                mask_map[layer.attention_type],
+                conv_mask,
+                messages,
+            )
+            if layer.is_block_boundary:
+                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+            hidden_states = new_hidden
+        return hidden_states, block_states
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+    ) -> torch.Tensor:
+        inputs_embeds = self.embed_tokens(input_ids)
+        batch_size, seq_len, hidden_size = inputs_embeds.shape
+        device = inputs_embeds.device
+
+        if position_ids is None:
+            position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+
+        mask_map, dist_map, conv_mask = build_masks_and_distances(
+            seq_len, device, inputs_embeds.dtype, self.config.sliding_window_size, attention_mask
+        )
+
+        hidden_states = inputs_embeds
+        block_states = inputs_embeds.new_zeros(batch_size, seq_len, 0, hidden_size)
+
+        loop_start = self.config.loop_layer_index_start
+        loop_end = self.config.loop_layer_index_end
+
+        # Pre-loop layers
+        for layer in self.layers[:loop_start]:
+            new_hidden = self._run_layer(
+                layer,
+                hidden_states,
+                block_states,
+                position_ids,
+                dist_map[layer.attention_type],
+                mask_map[layer.attention_type],
+                conv_mask,
+                None,
+            )
+            if layer.is_block_boundary:
+                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+            hidden_states = new_hidden
+
+        pre_loop_hidden = hidden_states
+        pre_loop_blocks = block_states
+        num_pre_loop_blocks = pre_loop_blocks.shape[-2]
+
+        # Pass 0 over loop layers
+        hidden_states, block_states = self._run_loop_pass(
+            hidden_states,
+            block_states,
+            position_ids,
+            mask_map,
+            dist_map,
+            conv_mask,
+            None,
+            None,
+        )
+
+        # Passes 1 .. loop_num_passes - 1
+        for _ in range(1, self.config.loop_num_passes):
+            prev_blocks = block_states[..., num_pre_loop_blocks + 1 :, :]
+            prev_hidden = hidden_states
+            if self.config.loop_checkpointing and self.training:
+                hidden_states, block_states = torch_checkpoint(
+                    lambda ph, pb, pvb, pvh: self._run_loop_pass(
+                        ph, pb, position_ids, mask_map, dist_map, conv_mask, pvb, pvh
+                    ),
+                    pre_loop_hidden,
+                    pre_loop_blocks,
+                    prev_blocks,
+                    prev_hidden,
+                    use_reentrant=False,
+                )
+            else:
+                hidden_states, block_states = self._run_loop_pass(
+                    pre_loop_hidden,
+                    pre_loop_blocks,
+                    position_ids,
+                    mask_map,
+                    dist_map,
+                    conv_mask,
+                    prev_blocks,
+                    prev_hidden,
+                )
+
+        # Post-loop layers
+        for layer in self.layers[loop_end:]:
+            new_hidden = self._run_layer(
+                layer,
+                hidden_states,
+                block_states,
+                position_ids,
+                dist_map[layer.attention_type],
+                mask_map[layer.attention_type],
+                conv_mask,
+                None,
+            )
+            if layer.is_block_boundary:
+                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+            hidden_states = new_hidden
+
+        hidden_states = self.final_input(block_states, hidden_states)[0]
+        return self.norm(hidden_states).to(inputs_embeds.dtype)
+
+
+class Inkling2LoopForCausalLM(nn.Module):
+    """Causal LM head + softcapped logits wrapper around ``Inkling2LoopTextModel``."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.model = Inkling2LoopTextModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
+        self.logit_softcap = Softcap(config.final_logit_softcapping)
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module: nn.Module) -> None:
+        std = self.config.initializer_range
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+        elif isinstance(module, nn.Conv1d):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+        elif isinstance(module, RMSNorm):
+            nn.init.ones_(module.weight)
+        elif isinstance(module, RelativePositionBias):
+            nn.init.normal_(module.proj, mean=0.0, std=std)
+        elif isinstance(module, MoEExperts):
+            nn.init.normal_(module.gate_up_proj, mean=0.0, std=std)
+            nn.init.normal_(module.down_proj, mean=0.0, std=std)
+        elif isinstance(module, TopKRouter):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+            nn.init.zeros_(module.e_score_correction_bias)
+        elif isinstance(module, (ScaledL2Clip, LogScaledL2Clip)):
+            nn.init.ones_(module.scale)
+        elif isinstance(module, DynamicShortConvolution):
+            nn.init.zeros_(module.static_weight)
+        elif isinstance(module, (BlockAttentionResidual, MessageAttentionResidual)):
+            nn.init.zeros_(module.query)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        labels: torch.LongTensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        hidden_states = self.model(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+        logits = self.logit_softcap(self.lm_head(hidden_states).float())
+        loss = None
+        if labels is not None:
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.shape[-1]),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+        return {"logits": logits, "loss": loss, "last_hidden_state": hidden_states}
+
+    @torch.no_grad()
+    def update_router_biases(self, gamma: float = 1e-3) -> None:
+        """Auxiliary-loss-free expert load balancing bias update (DeepSeek-V3 style)."""
+        for layer in self.model.layers:
+            counts = layer.mlp.last_expert_counts
+            if counts is None:
+                continue
+            avg = counts.float().mean()
+            delta = torch.sign(avg - counts.float()) * gamma
+            layer.mlp.gate.e_score_correction_bias.add_(delta)
+
+    def collect_routing_stats(self) -> dict[str, float]:
+        """Compute router load balance metrics across all layers."""
+        loads = []
+        active_fracs = []
+        for layer in self.model.layers:
+            counts = layer.mlp.last_expert_counts
+            if counts is None or counts.sum() == 0:
+                continue
+            c = counts.float()
+            mean_c = c.mean().clamp(min=1e-9)
+            loads.append((c.max() / mean_c).item())
+            active_fracs.append((c > 0).float().mean().item())
+        if not loads:
+            return {"max_load_ratio": 0.0, "active_expert_frac": 0.0}
+        return {
+            "max_load_ratio": sum(loads) / len(loads),
+            "active_expert_frac": sum(active_fracs) / len(active_fracs),
+        }
+
+    def num_parameters(self, effective_looped: bool = False) -> int:
+        if not effective_looped:
+            return sum(p.numel() for p in self.parameters())
+        total = sum(p.numel() for p in self.parameters())
+        loop_params = sum(
+            p.numel()
+            for layer in self.model.layers[
+                self.config.loop_layer_index_start : self.config.loop_layer_index_end
+            ]
+            for p in layer.parameters()
+        )
+        return total + (self.config.loop_num_passes - 1) * loop_params

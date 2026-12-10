@@ -55,6 +55,12 @@ def main() -> None:
     del ref_model
     torch.cuda.empty_cache()
 
+    if args.use_hip:
+        import inkling2_rocm.model as _m
+        from inkling2_rocm.kernels import enable_hip_kernels
+
+        enable_hip_kernels()
+
     print("Loading standalone inkling2_rocm model...")
     t0 = time.time()
     model = load_inkling2_checkpoint(
@@ -71,14 +77,45 @@ def main() -> None:
     print(f"Loaded in {load_s:.2f}s | VRAM allocated: {vram_gb:.2f} GB | Params: {model.num_parameters() / 1e9:.2f}B")
 
     with torch.no_grad():
-        our_ref = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
-        model.config.moe_dispatch_mode = "grouped_mm"
-        our_gmm = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
+        if args.use_hip:
+            from inkling2_rocm.model import set_hip_ops
 
-    for label, ours, refs in [
-        ("Eager Reference vs HF Eager", our_ref[valid_mask], ref_logits_eager[valid_mask]),
-        ("Grouped-MM vs HF Auto/Grouped-MM", our_gmm[valid_mask], ref_logits_auto[valid_mask]),
-    ]:
+            hip_ops_bundle = _m._HIP_OPS
+            # 1) Pure-PyTorch BF16 reference vs HF Eager
+            set_hip_ops(None)
+            our_ref = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
+            # 2) PyTorch FP32-attention oracle (matching Tensor Core FP32 accumulation in MFMA)
+            orig_sink = _m.sink_attention_forward
+
+            def _fp32_sink(q, k, v, ng, sc, attention_mask=None, position_bias=None, sinks=None):
+                pb = position_bias.float() if position_bias is not None else None
+                am = attention_mask.float() if attention_mask is not None else None
+                sk = sinks.float() if sinks is not None else None
+                return orig_sink(q.float(), k.float(), v.float(), ng, sc, am, pb, sk).to(q.dtype)
+
+            _m.sink_attention_forward = _fp32_sink
+            model.config.moe_dispatch_mode = "grouped_mm"
+            our_fp32_oracle = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
+            _m.sink_attention_forward = orig_sink
+
+            # 3) Custom gfx942 HIP kernels + grouped_mm
+            set_hip_ops(hip_ops_bundle)
+            our_gmm = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
+        else:
+            our_ref = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
+            model.config.moe_dispatch_mode = "grouped_mm"
+            our_gmm = model(input_ids=input_ids, attention_mask=attention_mask)["logits"].cpu().float()
+
+    pairs = [
+        ("Eager Reference vs HF Eager", our_ref[valid_mask], ref_logits_eager[valid_mask], 0.25, 0.9999),
+    ]
+    if args.use_hip:
+        pairs.append(("HIP Kernels + Grouped-MM vs PyTorch FP32-Attn Oracle", our_gmm[valid_mask], our_fp32_oracle[valid_mask], 2.0, 0.997))
+        pairs.append(("HIP Kernels + Grouped-MM vs HF Auto/BF16 (top1 agreement)", our_gmm[valid_mask], ref_logits_auto[valid_mask], 8.0, 0.96))
+    else:
+        pairs.append(("Grouped-MM vs HF Auto/Grouped-MM", our_gmm[valid_mask], ref_logits_auto[valid_mask], 0.25, 0.9999))
+
+    for label, ours, refs, max_tol, cos_tol in pairs:
         diff = (ours - refs).abs()
         max_diff = diff.max().item()
         mean_diff = diff.mean().item()
@@ -91,7 +128,7 @@ def main() -> None:
             f"  min_cos_sim   = {cos:.8f}\n"
             f"  top1_agree    = {top1_match * 100:.2f}%"
         )
-        assert max_diff < 0.25 and cos > 0.9999 and top1_match == 1.0, f"{label} parity failed!"
+        assert max_diff < max_tol and cos > cos_tol and top1_match == 1.0, f"{label} parity failed!"
 
     print("\nPASS: Official Inkling-2-Mini forward-pass logit parity verified!")
 

@@ -28,6 +28,8 @@ from inkling2_rocm.model import Inkling2LoopForCausalLM
 
 def categorize_kernel(name: str) -> str:
     low = name.lower()
+    if "inkling_hip" in low or "sink_relbias" in low or "softcapped_swiglu" in low or "block_attn_res" in low or "short_conv1d" in low or "nvfp4" in low or "mxfp8" in low:
+        return "Custom HIP (inkling_hip)"
     if "gemm" in low or "rocblas" in low or "hipblas" in low or "cijk" in low:
         return "GEMM (rocBLAS/hipBLAS)"
     if "triton" in low:
@@ -55,7 +57,12 @@ def run_profile(
     qat_mode: str | None,
     use_hip: bool,
     rocprof_only: bool,
+    optimizer_name: str,
 ) -> None:
+    if use_hip:
+        from inkling2_rocm.kernels import enable_hip_kernels
+
+        enable_hip_kernels()
     cfg = get_preset_config(preset, use_hip_kernels=use_hip)
     with torch.device("cuda:0"):
         model = Inkling2LoopForCausalLM(cfg)
@@ -69,13 +76,22 @@ def run_profile(
 
     input_ids = torch.randint(0, cfg.unpadded_vocab_size, (batch_size, seq_len), device="cuda:0")
     labels = input_ids.clone()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, foreach=True)
+    if optimizer_name == "adamw":
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, foreach=True)
+    elif optimizer_name == "sgd":
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-4, foreach=True)
+    else:
+        optimizer = None
 
     def step():
-        optimizer.zero_grad(set_to_none=True)
+        if optimizer is not None:
+            optimizer.zero_grad(set_to_none=True)
+        else:
+            model.zero_grad(set_to_none=True)
         out = model(input_ids, labels=labels)
         out["loss"].backward()
-        optimizer.step()
+        if optimizer is not None:
+            optimizer.step()
         return out["loss"]
 
     # Warmup
@@ -112,14 +128,12 @@ def run_profile(
     print("\n--- Top 25 GPU Kernels (by device time) ---")
     print(events.table(sort_by="cuda_time_total", row_limit=25))
 
-    # Aggregate by category
+    # Aggregate raw GPU kernels by exact name and by category
     cat_us: dict[str, float] = {}
     cat_calls: dict[str, int] = {}
+    kern_us: dict[str, float] = {}
+    kern_calls: dict[str, int] = {}
     total_gpu_us = 0.0
-    for evt in events:
-        if evt.device_time_total > 0 and evt.device_type.name == "CUDA":
-            pass
-    # Use raw event list for exact GPU kernel attribution
     raw = prof.events()
     for evt in raw:
         dt = getattr(evt, "device_time_total", 0.0)
@@ -127,9 +141,17 @@ def run_profile(
             c = categorize_kernel(evt.name)
             cat_us[c] = cat_us.get(c, 0.0) + dt
             cat_calls[c] = cat_calls.get(c, 0) + 1
+            kern_us[evt.name] = kern_us.get(evt.name, 0.0) + dt
+            kern_calls[evt.name] = kern_calls.get(evt.name, 0) + 1
             total_gpu_us += dt
 
     if total_gpu_us > 0:
+        print("\n--- Top 25 Raw Device Kernels ---")
+        for kname, us in sorted(kern_us.items(), key=lambda x: -x[1])[:25]:
+            pct = 100.0 * us / total_gpu_us
+            short = kname if len(kname) <= 78 else kname[:75] + "..."
+            print(f"  {us/1000:7.2f} ms ({pct:4.1f}%) [{kern_calls[kname]:5d}x] {short}")
+
         print("\n--- GPU Kernel Breakdown by Category ---")
         for c, us in sorted(cat_us.items(), key=lambda x: -x[1]):
             pct = 100.0 * us / total_gpu_us
@@ -146,6 +168,7 @@ def main() -> None:
     p.add_argument("--qat", default=None, choices=[None, "mixed", "nvfp4", "mxfp8"])
     p.add_argument("--hip", action="store_true")
     p.add_argument("--rocprof-only", action="store_true")
+    p.add_argument("--optimizer", default="sgd", choices=["sgd", "adamw", "none"])
     args = p.parse_args()
     run_profile(
         args.preset,
@@ -155,6 +178,7 @@ def main() -> None:
         args.qat,
         args.hip,
         args.rocprof_only,
+        args.optimizer,
     )
 
 

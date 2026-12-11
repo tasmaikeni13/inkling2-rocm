@@ -194,21 +194,48 @@ class ShortConvolution(nn.Module):
         hidden_states: torch.Tensor,
         dynamic_input: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
+        conv_cache: Any = None,
+        visit_idx: int = 0,
+        conv_idx: int = 2,
     ) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        seq_len = hidden_states.shape[1]
+        k = self.conv_kernel_size
+
+        if conv_cache is not None:
+            x = apply_mask_to_padding_states(hidden_states.float(), conv_mask).transpose(1, 2)
+            buf, prev_len = conv_cache.stage_conv(visit_idx, conv_idx, x, k)
+            if (
+                prev_len == 0
+                and self.use_hip_kernels
+                and _HIP_OPS is not None
+                and hasattr(_HIP_OPS, "short_conv1d")
+                and hidden_states.is_cuda
+                and k <= 8
+                and (conv_mask is None or conv_mask.ndim == 2)
+            ):
+                return _HIP_OPS.short_conv1d(hidden_states, self.conv1d.weight, conv_mask)
+            weight = self.conv1d.weight.squeeze(1).float()
+            out = F.conv1d(
+                buf,
+                weight.unsqueeze(1),
+                bias=None,
+                padding=k - 1,
+                groups=buf.shape[1],
+            )[:, :, prev_len : prev_len + seq_len].transpose(1, 2)
+            return ((out + hidden_states.float()) * self.inv_scale).to(input_dtype)
+
         # Use custom HIP sequence tiled conv directly on (B, S, C) layout when eligible on GPU.
         if (
             self.use_hip_kernels
             and _HIP_OPS is not None
             and hasattr(_HIP_OPS, "short_conv1d")
             and hidden_states.is_cuda
-            and self.conv_kernel_size <= 8
+            and k <= 8
             and (conv_mask is None or conv_mask.ndim == 2)
         ):
             return _HIP_OPS.short_conv1d(hidden_states, self.conv1d.weight, conv_mask)
 
-        input_dtype = hidden_states.dtype
-        seq_len = hidden_states.shape[1]
-        k = self.conv_kernel_size
         x = hidden_states.float()
         residual = x
         weight = self.conv1d.weight.squeeze(1).float()  # [C, k], index 0=oldest .. k-1=newest
@@ -253,6 +280,9 @@ class DynamicShortConvolution(nn.Module):
         hidden_states: torch.Tensor,
         dynamic_input: torch.Tensor,
         conv_mask: torch.Tensor | None = None,
+        conv_cache: Any = None,
+        visit_idx: int = 0,
+        conv_idx: int = 0,
     ) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         batch_size, seq_len, channels = hidden_states.shape
@@ -265,6 +295,8 @@ class DynamicShortConvolution(nn.Module):
         residual = x
         pad_mask = conv_mask[..., 0] if (conv_mask is not None and conv_mask.ndim == 3) else conv_mask
         x = apply_mask_to_padding_states(x, pad_mask).transpose(1, 2)  # [B, C, S]
+        if conv_cache is not None:
+            x, _ = conv_cache.stage_conv(visit_idx, conv_idx, x, k)
 
         weights = self.static_weight.float().T.view(self.num_heads, -1, k) + dynamic_weights.float().unsqueeze(-2)
         context = F.pad(x, (k - 1, 0))[..., -(seq_len + k - 1) :]
@@ -333,9 +365,19 @@ class KeyValueProjection(nn.Module):
         self,
         hidden_states: torch.Tensor,
         conv_mask: torch.Tensor | None = None,
+        conv_cache: Any = None,
+        visit_idx: int = 0,
+        conv_idx: int = 0,
     ) -> torch.Tensor:
         states = self.linear(hidden_states)
-        states = self.sconv(states, hidden_states, conv_mask=conv_mask)
+        states = self.sconv(
+            states,
+            hidden_states,
+            conv_mask=conv_mask,
+            conv_cache=conv_cache,
+            visit_idx=visit_idx,
+            conv_idx=conv_idx,
+        )
         states = states.view(*states.shape[:-1], -1, self.head_dim)
         return self.norm(states).transpose(1, 2)
 
@@ -438,6 +480,8 @@ class Inkling2Attention(nn.Module):
         conv_mask: torch.Tensor | None = None,
         key_hidden_states: torch.Tensor | None = None,
         value_hidden_states: torch.Tensor | None = None,
+        cache: Any = None,
+        visit_idx: int = 0,
     ) -> torch.Tensor:
         # Full attention layers pass separate Q/K/V depth streams; sliding layers share one stream.
         k_in = hidden_states if key_hidden_states is None else key_hidden_states
@@ -445,11 +489,14 @@ class Inkling2Attention(nn.Module):
         input_shape = hidden_states.shape[:-1]
 
         query_states = self.q_proj(hidden_states, position_ids)
-        key_states = self.k_proj(k_in, conv_mask=conv_mask)
-        value_states = self.v_proj(v_in, conv_mask=conv_mask)
+        key_states = self.k_proj(k_in, conv_mask=conv_mask, conv_cache=cache, visit_idx=visit_idx, conv_idx=0)
+        value_states = self.v_proj(v_in, conv_mask=conv_mask, conv_cache=cache, visit_idx=visit_idx, conv_idx=1)
+
+        if cache is not None:
+            key_states, value_states = cache.stage_kv(visit_idx, key_states, value_states)
 
         # Dispatch directly to custom CDNA3 MFMA FlashAttention when eligible on GPU.
-        # This avoids materializing [B, H, S, S] biases and eliminates gather/scatter backward atomics.
+        # Only runs when Q == K (uncached or initial prefill).
         if (
             self.config.use_hip_kernels
             and _HIP_OPS is not None
@@ -459,6 +506,7 @@ class Inkling2Attention(nn.Module):
             and self.head_dim in (64, 128)
             and attention_mask is None
             and (conv_mask is None or conv_mask.ndim == 2)
+            and query_states.shape[2] == key_states.shape[2]
         ):
             rel_logits = self.relative_position_bias.forward_logits(hidden_states, position_ids)
             sinks = self.sink_proj(hidden_states).transpose(1, 2)
@@ -862,6 +910,8 @@ class Inkling2DecoderLayer(nn.Module):
         attention_mask: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
         messages: torch.Tensor | None = None,
+        cache: Any = None,
+        visit_idx: int = 0,
     ) -> torch.Tensor:
         dtype = hidden_states.dtype
         block_residual = hidden_states
@@ -898,8 +948,12 @@ class Inkling2DecoderLayer(nn.Module):
             conv_mask=conv_mask,
             key_hidden_states=k_h,
             value_hidden_states=v_h,
+            cache=cache,
+            visit_idx=visit_idx,
         )
-        hidden_states = self.post_attention_convolution(attn_out, conv_mask=conv_mask)
+        hidden_states = self.post_attention_convolution(
+            attn_out, conv_mask=conv_mask, conv_cache=cache, visit_idx=visit_idx, conv_idx=2
+        )
 
         # At block boundaries, fold the incoming residual stream into block history
         # and start a fresh partial accumulator for the next block of layers.
@@ -913,7 +967,9 @@ class Inkling2DecoderLayer(nn.Module):
         if messages is not None:
             hidden_states = self.mlp_message_gate(hidden_states, mlp_msg)
         hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-        hidden_states = self.post_mlp_convolution(hidden_states, conv_mask=conv_mask)
+        hidden_states = self.post_mlp_convolution(
+            hidden_states, conv_mask=conv_mask, conv_cache=cache, visit_idx=visit_idx, conv_idx=3
+        )
         return (residual + hidden_states).to(dtype)
 
 
@@ -989,20 +1045,35 @@ def build_masks_and_distances(
     sliding_window_size: int,
     attention_mask: torch.Tensor | None = None,
     document_ids: torch.LongTensor | None = None,
+    *,
+    past_seen: int = 0,
+    kv_len_full: int | None = None,
+    kv_offset_full: int = 0,
+    kv_len_sw: int | None = None,
+    kv_offset_sw: int = 0,
+    cumulative_mask: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor | None]:
     """Construct causal masks, sliding window masks, and relative distance matrices `[Q, K]`."""
-    pos = torch.arange(seq_len, device=device)
-    rel_dist = pos[:, None] - pos[None, :]
+    klen_f = seq_len if kv_len_full is None else kv_len_full
+    klen_s = seq_len if kv_len_sw is None else kv_len_sw
+    q_pos = torch.arange(past_seen, past_seen + seq_len, device=device)
+    k_pos_f = torch.arange(kv_offset_full, kv_offset_full + klen_f, device=device)
+    k_pos_s = torch.arange(kv_offset_sw, kv_offset_sw + klen_s, device=device)
+    rel_dist_f = q_pos[:, None] - k_pos_f[None, :]
+    rel_dist_s = q_pos[:, None] - k_pos_s[None, :]
     neg_inf = torch.finfo(dtype).min
 
-    causal_ok = rel_dist >= 0
-    sliding_ok = causal_ok & (rel_dist < sliding_window_size)
+    causal_ok = rel_dist_f >= 0
+    sliding_ok = (rel_dist_s >= 0) & (rel_dist_s < sliding_window_size)
 
-    if attention_mask is not None:
-        pad_ok = attention_mask.bool()[:, None, None, :]
-        full_ok = causal_ok[None, None, :, :] & pad_ok
-        sw_ok = sliding_ok[None, None, :, :] & pad_ok
-        conv_mask: torch.Tensor | None = attention_mask.bool()
+    eff_k_mask = cumulative_mask if cumulative_mask is not None else attention_mask
+    if eff_k_mask is not None:
+        eff_b = eff_k_mask.bool()
+        full_pad = eff_b[:, kv_offset_full : kv_offset_full + klen_f][:, None, None, :]
+        sw_pad = eff_b[:, kv_offset_sw : kv_offset_sw + klen_s][:, None, None, :]
+        full_ok = causal_ok[None, None, :, :] & full_pad
+        sw_ok = sliding_ok[None, None, :, :] & sw_pad
+        conv_mask: torch.Tensor | None = attention_mask.bool() if attention_mask is not None else None
     else:
         full_ok = causal_ok[None, None, :, :]
         sw_ok = sliding_ok[None, None, :, :]
@@ -1018,7 +1089,7 @@ def build_masks_and_distances(
     full_mask = torch.where(full_ok, 0.0, neg_inf).to(dtype)
     sliding_mask = torch.where(sw_ok, 0.0, neg_inf).to(dtype)
     mask_map = {"full_attention": full_mask, "sliding_attention": sliding_mask}
-    dist_map = {"full_attention": rel_dist, "sliding_attention": rel_dist}
+    dist_map = {"full_attention": rel_dist_f, "sliding_attention": rel_dist_s}
     return mask_map, dist_map, conv_mask
 
 
@@ -1055,6 +1126,8 @@ class Inkling2LoopTextModel(nn.Module):
         attention_mask: torch.Tensor,
         conv_mask: torch.Tensor | None,
         messages: torch.Tensor | None,
+        cache: Any = None,
+        visit_idx: int = 0,
     ) -> torch.Tensor:
         if self.config.layer_checkpointing and self.training:
             return torch_checkpoint(
@@ -1076,6 +1149,8 @@ class Inkling2LoopTextModel(nn.Module):
             attention_mask=attention_mask,
             conv_mask=conv_mask,
             messages=messages,
+            cache=cache,
+            visit_idx=visit_idx,
         )
 
     def _run_loop_pass(
@@ -1090,6 +1165,7 @@ class Inkling2LoopTextModel(nn.Module):
         previous_hidden_states: torch.Tensor | None,
         visit_offset: int = 0,
         tap_visits: tuple[int, ...] = (),
+        cache: Any = None,
     ) -> tuple[torch.Tensor, ...]:
         """Run one pass across the middle recurrent core, optionally capturing tap states."""
         loop_start = self.config.loop_layer_index_start
@@ -1114,6 +1190,8 @@ class Inkling2LoopTextModel(nn.Module):
                 mask_map[layer.attention_type],
                 conv_mask,
                 messages,
+                cache=cache,
+                visit_idx=visit_id,
             )
             if layer.is_block_boundary:
                 block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
@@ -1132,6 +1210,7 @@ class Inkling2LoopTextModel(nn.Module):
         document_ids: torch.LongTensor | None = None,
         cu_seqlens: torch.LongTensor | None = None,
         num_loop_passes: int | None = None,
+        cache: Any = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -1139,6 +1218,14 @@ class Inkling2LoopTextModel(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids)
         batch_size, seq_len, hidden_size = inputs_embeds.shape
         device = inputs_embeds.device
+
+        past_seen = cache.seen_tokens if cache is not None else 0
+        if cache is not None and position_ids is None and document_ids is None and cu_seqlens is None:
+            position_ids = (
+                torch.arange(past_seen, past_seen + seq_len, device=device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+            )
 
         eff_attn_mask, position_ids, eff_doc_ids, doc_conv_mask = resolve_packed_sequence_args(
             batch_size,
@@ -1154,6 +1241,8 @@ class Inkling2LoopTextModel(nn.Module):
         if passes < 1:
             raise ValueError(f"num_loop_passes ({passes}) must be >= 1")
 
+        cum_mask = cache.stage_attention_mask(batch_size, seq_len, eff_attn_mask, device) if cache is not None else None
+
         # Skip allocating [Q, K] masks and relative distance matrices when fused HIP attention is eligible.
         use_fused_attn = (
             self.config.use_hip_kernels
@@ -1164,12 +1253,19 @@ class Inkling2LoopTextModel(nn.Module):
             and self.config.head_dim in (64, 128)
             and self.config.swa_head_dim in (64, 128)
             and eff_doc_ids is None
+            and past_seen == 0
         )
         if use_fused_attn:
             conv_mask = eff_attn_mask.bool() if eff_attn_mask is not None else None
             mask_map = {"full_attention": None, "sliding_attention": None}
             dist_map = {"full_attention": None, "sliding_attention": None}
         else:
+            if cache is not None:
+                kv_len_f, kv_off_f = past_seen + seq_len, 0
+                kv_len_s, kv_off_s = cache.get_sliding_kv_range(seq_len)
+            else:
+                kv_len_f, kv_off_f = seq_len, 0
+                kv_len_s, kv_off_s = seq_len, 0
             mask_map, dist_map, conv_mask = build_masks_and_distances(
                 seq_len,
                 device,
@@ -1177,6 +1273,12 @@ class Inkling2LoopTextModel(nn.Module):
                 self.config.sliding_window_size,
                 eff_attn_mask,
                 document_ids=eff_doc_ids,
+                past_seen=past_seen,
+                kv_len_full=kv_len_f,
+                kv_offset_full=kv_off_f,
+                kv_len_sw=kv_len_s,
+                kv_offset_sw=kv_off_s,
+                cumulative_mask=cum_mask,
             )
             if doc_conv_mask is not None:
                 conv_mask = doc_conv_mask
@@ -1205,6 +1307,8 @@ class Inkling2LoopTextModel(nn.Module):
                 mask_map[layer.attention_type],
                 conv_mask,
                 None,
+                cache=cache,
+                visit_idx=visit_id,
             )
             if layer.is_block_boundary:
                 block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
@@ -1229,6 +1333,7 @@ class Inkling2LoopTextModel(nn.Module):
             None,
             visit_offset=loop_start,
             tap_visits=pass0_taps,
+            cache=cache,
         )
         hidden_states, block_states = pass0_out[0], pass0_out[1]
         for vid, tensor in zip(pass0_taps, pass0_out[2:]):
@@ -1241,7 +1346,7 @@ class Inkling2LoopTextModel(nn.Module):
             prev_hidden = hidden_states
             v_off = loop_start + pass_idx * core_len
             pass_taps = tuple(sorted(v for v in tap_set if v_off <= v < v_off + core_len))
-            if self.config.loop_checkpointing and self.training:
+            if self.config.loop_checkpointing and self.training and cache is None:
                 pass_out = torch_checkpoint(
                     lambda ph, pb, pvb, pvh, vo=v_off, pt=pass_taps: self._run_loop_pass(
                         ph, pb, position_ids, mask_map, dist_map, conv_mask, pvb, pvh,
@@ -1265,6 +1370,7 @@ class Inkling2LoopTextModel(nn.Module):
                     prev_hidden,
                     visit_offset=v_off,
                     tap_visits=pass_taps,
+                    cache=cache,
                 )
             hidden_states, block_states = pass_out[0], pass_out[1]
             for vid, tensor in zip(pass_taps, pass_out[2:]):
@@ -1285,6 +1391,8 @@ class Inkling2LoopTextModel(nn.Module):
                 mask_map[layer.attention_type],
                 conv_mask,
                 None,
+                cache=cache,
+                visit_idx=visit_id,
             )
             if layer.is_block_boundary:
                 block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
@@ -1463,6 +1571,7 @@ class Inkling2LoopForCausalLM(nn.Module):
         cu_seqlens: torch.LongTensor | None = None,
         num_loop_passes: int | None = None,
         return_logits: bool | None = None,
+        cache: Any = None,
     ) -> dict[str, Any]:
         model_out = self.model(
             input_ids=input_ids,
@@ -1473,6 +1582,7 @@ class Inkling2LoopForCausalLM(nn.Module):
             document_ids=document_ids,
             cu_seqlens=cu_seqlens,
             num_loop_passes=num_loop_passes,
+            cache=cache,
         )
         if aux_layer_ids is not None:
             hidden_states, aux_hidden_states = model_out
@@ -1562,6 +1672,7 @@ class Inkling2LoopModel(nn.Module):
         document_ids: torch.LongTensor | None = None,
         cu_seqlens: torch.LongTensor | None = None,
         num_loop_passes: int | None = None,
+        cache: Any = None,
     ) -> dict[str, Any]:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -1587,6 +1698,7 @@ class Inkling2LoopModel(nn.Module):
             document_ids=document_ids,
             cu_seqlens=cu_seqlens,
             num_loop_passes=num_loop_passes,
+            cache=cache,
         )
         if aux_layer_ids is not None:
             last_hidden, aux_hidden_states = lm_out
@@ -1665,6 +1777,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         cu_seqlens: torch.LongTensor | None = None,
         num_loop_passes: int | None = None,
         return_logits: bool | None = None,
+        cache: Any = None,
     ) -> dict[str, Any]:
         outputs = self.model(
             input_ids=input_ids,
@@ -1677,6 +1790,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
             document_ids=document_ids,
             cu_seqlens=cu_seqlens,
             num_loop_passes=num_loop_passes,
+            cache=cache,
         )
         hidden_states = outputs["last_hidden_state"]
         logits, loss = _compute_lm_head_and_loss(

@@ -265,17 +265,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Check official Inkling-2-Mini forward logit parity")
     parser.add_argument("--repo", default="thinkingmachines/Inkling-2-Mini")
     parser.add_argument("--use-hip", action="store_true", help="Enable custom HIP kernels if available")
+    parser.add_argument("--text", action="store_true", help="Run text-only causal LM parity check")
     parser.add_argument("--multimodal", action="store_true", help="Run multimodal vision+decoder parity check")
     parser.add_argument("--varloop", action="store_true", help="Run TML-d24-varloop-research multi-pass check")
+    parser.add_argument("--all", action="store_true", help="Run text, multimodal, and varloop parity checks")
     args = parser.parse_args()
 
-    if args.varloop:
-        repo = "thinkingmachines/TML-d24-varloop-research" if args.repo == "thinkingmachines/Inkling-2-Mini" else args.repo
-        verify_varloop_parity(repo, args.use_hip)
-    elif args.multimodal:
-        verify_multimodal_parity(args.repo, args.use_hip)
-    else:
+    run_all = args.all
+    ran_any = False
+    if run_all or args.text or (not args.multimodal and not args.varloop):
         verify_text_parity(args.repo, args.use_hip)
+        ran_any = True
+    if run_all or args.multimodal:
+        verify_multimodal_parity(args.repo, args.use_hip)
+        ran_any = True
+    if run_all or args.varloop:
+        var_repo = "thinkingmachines/TML-d24-varloop-research" if (run_all or args.repo == "thinkingmachines/Inkling-2-Mini") else args.repo
+        verify_varloop_parity(var_repo, args.use_hip)
+        ran_any = True
+    assert ran_any
 
 
 if __name__ == "__main__":

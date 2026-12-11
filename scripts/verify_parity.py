@@ -207,14 +207,72 @@ def verify_multimodal_parity(repo: str, use_hip: bool) -> None:
     print("\nPASS: Official Inkling-2-Mini multimodal vision + decoder parity verified!")
 
 
+def verify_varloop_parity(repo: str, use_hip: bool, passes_list: tuple[int, ...] = (1, 2, 3, 4, 5)) -> None:
+    import gc
+    from transformers import AutoTokenizer, Inkling2LoopForCausalLM as HFVarloopModel
+
+    tok = AutoTokenizer.from_pretrained(repo)
+    prompt = "The AMD MI300X CDNA 3 accelerator achieves variable-depth reasoning using"
+    ids = tok(prompt, return_tensors="pt", add_special_tokens=False)["input_ids"].cuda()
+
+    print(f"Checking variable-loop HF parity for {repo} across passes {passes_list}...")
+    hf_model = HFVarloopModel.from_pretrained(repo, dtype=torch.bfloat16, device_map="cuda:0", use_kernels=False)
+    hf_model.eval()
+    hf_ref = {}
+    with torch.no_grad():
+        for p in passes_list:
+            hf_model.config.loop_num_passes = p
+            hf_model.model.config.loop_num_passes = p
+            hf_ref[p] = hf_model(ids).logits[0].cpu().float()
+    del hf_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    if use_hip:
+        from inkling2_rocm.kernels import enable_hip_kernels
+
+        enable_hip_kernels()
+
+    model = load_inkling2_checkpoint(
+        repo,
+        device="cuda:0",
+        dtype=torch.bfloat16,
+        match_hf_dequant=True,
+        use_hip_kernels=use_hip,
+        moe_dispatch_mode="grouped_mm",
+    )
+    model.eval()
+    assert model.config.is_varloop, f"Expected is_varloop=True in {repo}"
+
+    with torch.no_grad():
+        for p in passes_list:
+            ours = model(ids, num_loop_passes=p)["logits"][0].cpu().float()
+            refs = hf_ref[p]
+            cos_min = F.cosine_similarity(ours, refs, dim=-1).min().item()
+            cos_last = F.cosine_similarity(ours[-1], refs[-1], dim=0).item()
+            top1 = (ours[-1].argmax() == refs[-1].argmax()).item()
+            eff = 24 + (p - 1) * model.config.num_loop_layers
+            print(
+                f"  [Varloop passes={p} eff_layers={eff}] "
+                f"min_cos={cos_min:.6f} last_cos={cos_last:.6f} top1_eq={top1}"
+            )
+            assert cos_last > 0.999 and top1
+
+    print("\nPASS: Variable-loop forward logit parity verified across all pass counts!")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Check official Inkling-2-Mini forward logit parity")
     parser.add_argument("--repo", default="thinkingmachines/Inkling-2-Mini")
     parser.add_argument("--use-hip", action="store_true", help="Enable custom HIP kernels if available")
     parser.add_argument("--multimodal", action="store_true", help="Run multimodal vision+decoder parity check")
+    parser.add_argument("--varloop", action="store_true", help="Run TML-d24-varloop-research multi-pass check")
     args = parser.parse_args()
 
-    if args.multimodal:
+    if args.varloop:
+        repo = "thinkingmachines/TML-d24-varloop-research" if args.repo == "thinkingmachines/Inkling-2-Mini" else args.repo
+        verify_varloop_parity(repo, args.use_hip)
+    elif args.multimodal:
         verify_multimodal_parity(args.repo, args.use_hip)
     else:
         verify_text_parity(args.repo, args.use_hip)

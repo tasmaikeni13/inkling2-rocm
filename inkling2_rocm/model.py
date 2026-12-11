@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from .config import Inkling2LoopConfig, Inkling2VisionConfig
+from .loss import softcapped_linear_cross_entropy
 from .vision import (
     Inkling2VisionEmbeddings,
     Inkling2VisionEncoderLayer,
@@ -194,27 +195,36 @@ class ShortConvolution(nn.Module):
         dynamic_input: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Use custom HIP sequence tiled conv directly on (B, S, C) layout when active on GPU.
+        # Use custom HIP sequence tiled conv directly on (B, S, C) layout when eligible on GPU.
         if (
             self.use_hip_kernels
             and _HIP_OPS is not None
             and hasattr(_HIP_OPS, "short_conv1d")
             and hidden_states.is_cuda
             and self.conv_kernel_size <= 8
+            and (conv_mask is None or conv_mask.ndim == 2)
         ):
             return _HIP_OPS.short_conv1d(hidden_states, self.conv1d.weight, conv_mask)
 
         input_dtype = hidden_states.dtype
         seq_len = hidden_states.shape[1]
+        k = self.conv_kernel_size
         x = hidden_states.float()
         residual = x
+        weight = self.conv1d.weight.squeeze(1).float()  # [C, k], index 0=oldest .. k-1=newest
+
+        if conv_mask is not None and conv_mask.ndim == 3:
+            windows = F.pad(x, (0, 0, k - 1, 0)).unfold(1, k, 1)  # [B, S, C, k] (oldest..newest)
+            windows = windows * conv_mask.flip(-1)[:, :, None, :].to(windows.dtype)
+            out = (windows * weight.view(1, 1, -1, k)).sum(dim=-1)
+            return ((out + residual) * self.inv_scale).to(input_dtype)
+
         x = apply_mask_to_padding_states(x, conv_mask).transpose(1, 2)
-        weight = self.conv1d.weight.squeeze(1).float()
         out = F.conv1d(
             x,
             weight.unsqueeze(1),
             bias=None,
-            padding=self.conv_kernel_size - 1,
+            padding=k - 1,
             groups=x.shape[1],
         )[:, :, :seq_len]
         out = out.transpose(1, 2)
@@ -253,13 +263,16 @@ class DynamicShortConvolution(nn.Module):
 
         x = hidden_states.float()
         residual = x
-        x = apply_mask_to_padding_states(x, conv_mask).transpose(1, 2)  # [B, C, S]
+        pad_mask = conv_mask[..., 0] if (conv_mask is not None and conv_mask.ndim == 3) else conv_mask
+        x = apply_mask_to_padding_states(x, pad_mask).transpose(1, 2)  # [B, C, S]
 
         weights = self.static_weight.float().T.view(self.num_heads, -1, k) + dynamic_weights.float().unsqueeze(-2)
         context = F.pad(x, (k - 1, 0))[..., -(seq_len + k - 1) :]
         # Flip windows along kernel dimension so tap 0 multiplies the newest causal element.
         windows = context.unfold(-1, k, 1).flip(-1).transpose(1, 2)  # [B, S, C, k]
         windows = windows.reshape(*weights.shape)
+        if conv_mask is not None and conv_mask.ndim == 3:
+            windows = windows * conv_mask[:, :, None, None, :].to(windows.dtype)
         conv_out = (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
         return ((conv_out + residual) * self.inv_scale).to(input_dtype)
 
@@ -444,6 +457,8 @@ class Inkling2Attention(nn.Module):
             and query_states.is_cuda
             and query_states.dtype == torch.bfloat16
             and self.head_dim in (64, 128)
+            and attention_mask is None
+            and (conv_mask is None or conv_mask.ndim == 2)
         ):
             rel_logits = self.relative_position_bias.forward_logits(hidden_states, position_ids)
             sinks = self.sink_proj(hidden_states).transpose(1, 2)
@@ -913,12 +928,67 @@ class NormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
+def resolve_packed_sequence_args(
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    *,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    document_ids: torch.LongTensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    conv_kernel_size: int = 4,
+) -> tuple[torch.Tensor | None, torch.LongTensor, torch.LongTensor | None, torch.Tensor | None]:
+    """Normalize packed `document_ids` / `cu_seqlens` into local `position_ids` and tap masks."""
+    if cu_seqlens is not None:
+        if document_ids is not None:
+            raise ValueError("Specify at most one of document_ids or cu_seqlens")
+        if batch_size != 1:
+            raise ValueError(f"cu_seqlens packing expects batch_size == 1, got {batch_size}")
+        doc = torch.full((1, seq_len), -1, device=device, dtype=torch.long)
+        starts = cu_seqlens.tolist()
+        for doc_idx in range(len(starts) - 1):
+            s0, s1 = int(starts[doc_idx]), int(starts[doc_idx + 1])
+            if s1 > s0:
+                doc[0, max(0, s0) : min(seq_len, s1)] = doc_idx
+        document_ids = doc
+
+    if document_ids is None:
+        if position_ids is None:
+            position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+        return attention_mask, position_ids, None, None
+
+    eff_doc = document_ids.to(device=device, dtype=torch.long)
+    if attention_mask is not None:
+        eff_doc = torch.where(attention_mask.bool().to(device=device), eff_doc, -1)
+
+    if position_ids is None:
+        is_start = torch.ones_like(eff_doc, dtype=torch.bool)
+        if seq_len > 1:
+            is_start[:, 1:] = eff_doc[:, 1:] != eff_doc[:, :-1]
+        idx = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+        doc_starts = torch.cummax(torch.where(is_start, idx, 0), dim=-1).values
+        position_ids = torch.where(eff_doc >= 0, idx - doc_starts, 0)
+
+    tap_masks: list[torch.Tensor] = [eff_doc >= 0]
+    for lag in range(1, conv_kernel_size):
+        if seq_len <= lag:
+            tap_masks.append(torch.zeros_like(eff_doc, dtype=torch.bool))
+        else:
+            prev = F.pad(eff_doc[:, :-lag], (lag, 0), value=-1)
+            tap_masks.append((eff_doc >= 0) & (prev == eff_doc))
+    doc_conv_mask = torch.stack(tap_masks, dim=-1)  # [B, S, K]
+    eff_attn_mask = (eff_doc >= 0) if attention_mask is None else (attention_mask.bool() & (eff_doc >= 0))
+    return eff_attn_mask, position_ids, eff_doc, doc_conv_mask
+
+
 def build_masks_and_distances(
     seq_len: int,
     device: torch.device,
     dtype: torch.dtype,
     sliding_window_size: int,
     attention_mask: torch.Tensor | None = None,
+    document_ids: torch.LongTensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor | None]:
     """Construct causal masks, sliding window masks, and relative distance matrices `[Q, K]`."""
     pos = torch.arange(seq_len, device=device)
@@ -932,11 +1002,18 @@ def build_masks_and_distances(
         pad_ok = attention_mask.bool()[:, None, None, :]
         full_ok = causal_ok[None, None, :, :] & pad_ok
         sw_ok = sliding_ok[None, None, :, :] & pad_ok
-        conv_mask = attention_mask.bool()
+        conv_mask: torch.Tensor | None = attention_mask.bool()
     else:
         full_ok = causal_ok[None, None, :, :]
         sw_ok = sliding_ok[None, None, :, :]
         conv_mask = None
+
+    if document_ids is not None:
+        same_doc = (document_ids[:, None, :, None] == document_ids[:, None, None, :]) & (
+            document_ids[:, None, None, :] >= 0
+        )
+        full_ok = full_ok & same_doc
+        sw_ok = sw_ok & same_doc
 
     full_mask = torch.where(full_ok, 0.0, neg_inf).to(dtype)
     sliding_mask = torch.where(sw_ok, 0.0, neg_inf).to(dtype)
@@ -1052,6 +1129,9 @@ class Inkling2LoopTextModel(nn.Module):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         aux_layer_ids: list[int] | tuple[int, ...] | None = None,
+        document_ids: torch.LongTensor | None = None,
+        cu_seqlens: torch.LongTensor | None = None,
+        num_loop_passes: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -1060,8 +1140,19 @@ class Inkling2LoopTextModel(nn.Module):
         batch_size, seq_len, hidden_size = inputs_embeds.shape
         device = inputs_embeds.device
 
-        if position_ids is None:
-            position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+        eff_attn_mask, position_ids, eff_doc_ids, doc_conv_mask = resolve_packed_sequence_args(
+            batch_size,
+            seq_len,
+            device,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            document_ids=document_ids,
+            cu_seqlens=cu_seqlens,
+            conv_kernel_size=self.config.sconv_kernel_size,
+        )
+        passes = self.config.loop_num_passes if num_loop_passes is None else int(num_loop_passes)
+        if passes < 1:
+            raise ValueError(f"num_loop_passes ({passes}) must be >= 1")
 
         # Skip allocating [Q, K] masks and relative distance matrices when fused HIP attention is eligible.
         use_fused_attn = (
@@ -1072,15 +1163,23 @@ class Inkling2LoopTextModel(nn.Module):
             and inputs_embeds.dtype == torch.bfloat16
             and self.config.head_dim in (64, 128)
             and self.config.swa_head_dim in (64, 128)
+            and eff_doc_ids is None
         )
         if use_fused_attn:
-            conv_mask = attention_mask.bool() if attention_mask is not None else None
+            conv_mask = eff_attn_mask.bool() if eff_attn_mask is not None else None
             mask_map = {"full_attention": None, "sliding_attention": None}
             dist_map = {"full_attention": None, "sliding_attention": None}
         else:
             mask_map, dist_map, conv_mask = build_masks_and_distances(
-                seq_len, device, inputs_embeds.dtype, self.config.sliding_window_size, attention_mask
+                seq_len,
+                device,
+                inputs_embeds.dtype,
+                self.config.sliding_window_size,
+                eff_attn_mask,
+                document_ids=eff_doc_ids,
             )
+            if doc_conv_mask is not None:
+                conv_mask = doc_conv_mask
 
         tap_order = tuple(aux_layer_ids) if aux_layer_ids is not None else ()
         tap_set = set(tap_order)
@@ -1137,7 +1236,7 @@ class Inkling2LoopTextModel(nn.Module):
 
         # Subsequent passes can be wrapped in loop level activation checkpointing
         # to trade modest recomputation for constant VRAM across loop depths.
-        for pass_idx in range(1, self.config.loop_num_passes):
+        for pass_idx in range(1, passes):
             prev_blocks = block_states[..., num_pre_loop_blocks + 1 :, :]
             prev_hidden = hidden_states
             v_off = loop_start + pass_idx * core_len
@@ -1172,7 +1271,7 @@ class Inkling2LoopTextModel(nn.Module):
                 aux_captured[vid] = tensor
 
         # Suffix layers after the recurrent core.
-        suffix_offset = loop_start + self.config.loop_num_passes * core_len
+        suffix_offset = loop_start + passes * core_len
         for idx, layer in enumerate(self.layers[loop_end:]):
             visit_id = suffix_offset + idx
             if visit_id in tap_set:
@@ -1193,7 +1292,7 @@ class Inkling2LoopTextModel(nn.Module):
 
         hidden_states = self.final_input(block_states, hidden_states)[0]
         final_out = self.norm(hidden_states).to(inputs_embeds.dtype)
-        final_visit = self.config.total_effective_layers
+        final_visit = self.config.num_hidden_layers + (passes - 1) * core_len
         if final_visit in tap_set:
             aux_captured[final_visit] = final_out
         if aux_layer_ids is not None:
@@ -1244,14 +1343,68 @@ def _init_inkling2_module_weights(
         nn.init.zeros_(module.query)
 
 
-def _compute_softcapped_ce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    shift_logits = logits[..., :-1, :].contiguous()
-    shift_labels = labels[..., 1:].contiguous()
-    return F.cross_entropy(
-        shift_logits.view(-1, shift_logits.shape[-1]),
-        shift_labels.view(-1),
-        ignore_index=-100,
+def _mask_packed_labels(
+    labels: torch.LongTensor,
+    document_ids: torch.LongTensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+) -> torch.LongTensor:
+    if document_ids is None and cu_seqlens is None:
+        return labels
+    if document_ids is None:
+        assert cu_seqlens is not None
+        doc = torch.full((1, labels.shape[1]), -1, device=labels.device, dtype=torch.long)
+        starts = cu_seqlens.tolist()
+        for doc_idx in range(len(starts) - 1):
+            s0, s1 = int(starts[doc_idx]), int(starts[doc_idx + 1])
+            if s1 > s0:
+                doc[0, max(0, s0) : min(labels.shape[1], s1)] = doc_idx
+        document_ids = doc
+    eff = labels.clone()
+    doc = document_ids.to(device=labels.device, dtype=torch.long)
+    eff[doc < 0] = -100
+    if eff.shape[1] > 1:
+        cross_doc = doc[:, 1:] != doc[:, :-1]
+        eff[:, 1:][cross_doc] = -100
+    return eff
+
+
+def _compute_lm_head_and_loss(
+    hidden_states: torch.Tensor,
+    lm_head: nn.Linear,
+    logit_softcap: Softcap,
+    config: Inkling2LoopConfig,
+    labels: torch.LongTensor | None,
+    document_ids: torch.LongTensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    return_logits: bool | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    want_logits = (return_logits is True) or (labels is None and return_logits is not False)
+    eff_labels = (
+        _mask_packed_labels(labels, document_ids=document_ids, cu_seqlens=cu_seqlens)
+        if labels is not None
+        else None
     )
+    if eff_labels is not None and config.use_chunked_loss and not want_logits:
+        loss = softcapped_linear_cross_entropy(
+            hidden_states,
+            lm_head.weight,
+            eff_labels,
+            softcap=config.final_logit_softcapping,
+            chunk_size=config.loss_chunk_size,
+        )
+        return None, loss
+
+    logits = logit_softcap(lm_head(hidden_states).float())
+    loss = None
+    if eff_labels is not None:
+        shift_logits = logits[..., :-1, :].contiguous()
+        shift_labels = eff_labels[..., 1:].contiguous()
+        loss = F.cross_entropy(
+            shift_logits.view(-1, shift_logits.shape[-1]),
+            shift_labels.view(-1),
+            ignore_index=-100,
+        )
+    return (logits if want_logits or return_logits is None else None), loss
 
 
 def _update_layers_router_biases(layers: nn.ModuleList, gamma: float) -> None:
@@ -1306,6 +1459,10 @@ class Inkling2LoopForCausalLM(nn.Module):
         labels: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         aux_layer_ids: list[int] | tuple[int, ...] | None = None,
+        document_ids: torch.LongTensor | None = None,
+        cu_seqlens: torch.LongTensor | None = None,
+        num_loop_passes: int | None = None,
+        return_logits: bool | None = None,
     ) -> dict[str, Any]:
         model_out = self.model(
             input_ids=input_ids,
@@ -1313,13 +1470,24 @@ class Inkling2LoopForCausalLM(nn.Module):
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             aux_layer_ids=aux_layer_ids,
+            document_ids=document_ids,
+            cu_seqlens=cu_seqlens,
+            num_loop_passes=num_loop_passes,
         )
         if aux_layer_ids is not None:
             hidden_states, aux_hidden_states = model_out
         else:
             hidden_states, aux_hidden_states = model_out, None
-        logits = self.logit_softcap(self.lm_head(hidden_states).float())
-        loss = _compute_softcapped_ce_loss(logits, labels) if labels is not None else None
+        logits, loss = _compute_lm_head_and_loss(
+            hidden_states,
+            self.lm_head,
+            self.logit_softcap,
+            self.config,
+            labels,
+            document_ids=document_ids,
+            cu_seqlens=cu_seqlens,
+            return_logits=return_logits,
+        )
         out: dict[str, Any] = {"logits": logits, "loss": loss, "last_hidden_state": hidden_states}
         if aux_hidden_states is not None:
             out["aux_hidden_states"] = aux_hidden_states
@@ -1391,6 +1559,9 @@ class Inkling2LoopModel(nn.Module):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         aux_layer_ids: list[int] | tuple[int, ...] | None = None,
+        document_ids: torch.LongTensor | None = None,
+        cu_seqlens: torch.LongTensor | None = None,
+        num_loop_passes: int | None = None,
     ) -> dict[str, Any]:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -1413,6 +1584,9 @@ class Inkling2LoopModel(nn.Module):
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             aux_layer_ids=aux_layer_ids,
+            document_ids=document_ids,
+            cu_seqlens=cu_seqlens,
+            num_loop_passes=num_loop_passes,
         )
         if aux_layer_ids is not None:
             last_hidden, aux_hidden_states = lm_out
@@ -1487,6 +1661,10 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         labels: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         aux_layer_ids: list[int] | tuple[int, ...] | None = None,
+        document_ids: torch.LongTensor | None = None,
+        cu_seqlens: torch.LongTensor | None = None,
+        num_loop_passes: int | None = None,
+        return_logits: bool | None = None,
     ) -> dict[str, Any]:
         outputs = self.model(
             input_ids=input_ids,
@@ -1496,10 +1674,21 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             aux_layer_ids=aux_layer_ids,
+            document_ids=document_ids,
+            cu_seqlens=cu_seqlens,
+            num_loop_passes=num_loop_passes,
         )
         hidden_states = outputs["last_hidden_state"]
-        logits = self.logit_softcap(self.lm_head(hidden_states).float())
-        loss = _compute_softcapped_ce_loss(logits, labels) if labels is not None else None
+        logits, loss = _compute_lm_head_and_loss(
+            hidden_states,
+            self.lm_head,
+            self.logit_softcap,
+            self.config,
+            labels,
+            document_ids=document_ids,
+            cu_seqlens=cu_seqlens,
+            return_logits=return_logits,
+        )
         out: dict[str, Any] = {
             "logits": logits,
             "loss": loss,

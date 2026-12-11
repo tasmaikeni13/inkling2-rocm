@@ -340,6 +340,8 @@ class Inkling2LoopConfig:
     use_hip_kernels: bool = True
     loop_checkpointing: bool = False
     layer_checkpointing: bool = False
+    use_chunked_loss: bool = True
+    loss_chunk_size: int = 512
     moe_dispatch_mode: str = "grouped_mm"  # "grouped_mm", "sorted", or "reference"
     qat_mode: str | None = None  # None, "nvfp4", "mxfp8", or "mixed"
 

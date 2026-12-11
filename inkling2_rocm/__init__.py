@@ -6,6 +6,7 @@ and causal language modeling wrapper.
 
 from .config import Inkling2DSparkConfig, Inkling2LoopConfig, Inkling2VisionConfig, get_preset_config
 from .dspark import DSparkKVCache, Inkling2DSparkModel, load_dspark_model
+from .loss import softcapped_linear_cross_entropy
 from .model import (
     Inkling2LoopForCausalLM,
     Inkling2LoopForConditionalGeneration,
@@ -33,4 +34,5 @@ __all__ = [
     "Inkling2VisionModel",
     "get_preset_config",
     "load_dspark_model",
+    "softcapped_linear_cross_entropy",
 ]

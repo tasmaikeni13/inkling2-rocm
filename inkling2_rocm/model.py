@@ -1011,11 +1011,18 @@ class Inkling2LoopTextModel(nn.Module):
         conv_mask: torch.Tensor | None,
         previous_block_states: torch.Tensor | None,
         previous_hidden_states: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one pass across the middle recurrent core, optionally reading prior pass messages."""
+        visit_offset: int = 0,
+        tap_visits: tuple[int, ...] = (),
+    ) -> tuple[torch.Tensor, ...]:
+        """Run one pass across the middle recurrent core, optionally capturing tap states."""
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
+        tap_set = set(tap_visits)
+        captured: dict[int, torch.Tensor] = {}
         for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
+            visit_id = visit_offset + loop_layer_idx
+            if visit_id in tap_set:
+                captured[visit_id] = hidden_states
             messages = (
                 self.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
                 if previous_block_states is not None
@@ -1034,7 +1041,9 @@ class Inkling2LoopTextModel(nn.Module):
             if layer.is_block_boundary:
                 block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
             hidden_states = new_hidden
-        return hidden_states, block_states
+        if not tap_visits:
+            return hidden_states, block_states
+        return (hidden_states, block_states, *(captured[v] for v in tap_visits))
 
     def forward(
         self,
@@ -1042,7 +1051,8 @@ class Inkling2LoopTextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        aux_layer_ids: list[int] | tuple[int, ...] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
         if inputs_embeds is None:
@@ -1072,14 +1082,21 @@ class Inkling2LoopTextModel(nn.Module):
                 seq_len, device, inputs_embeds.dtype, self.config.sliding_window_size, attention_mask
             )
 
+        tap_order = tuple(aux_layer_ids) if aux_layer_ids is not None else ()
+        tap_set = set(tap_order)
+        aux_captured: dict[int, torch.Tensor] = {}
+
         hidden_states = inputs_embeds
         block_states = inputs_embeds.new_zeros(batch_size, seq_len, 0, hidden_size)
 
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
+        core_len = self.config.num_loop_layers
 
         # Prefix layers before the recurrent core.
-        for layer in self.layers[:loop_start]:
+        for visit_id, layer in enumerate(self.layers[:loop_start]):
+            if visit_id in tap_set:
+                aux_captured[visit_id] = hidden_states
             new_hidden = self._run_layer(
                 layer,
                 hidden_states,
@@ -1101,7 +1118,8 @@ class Inkling2LoopTextModel(nn.Module):
         num_pre_loop_blocks = pre_loop_blocks.shape[-2]
 
         # Loop pass 0 runs without cross pass messages.
-        hidden_states, block_states = self._run_loop_pass(
+        pass0_taps = tuple(sorted(v for v in tap_set if loop_start <= v < loop_start + core_len))
+        pass0_out = self._run_loop_pass(
             hidden_states,
             block_states,
             position_ids,
@@ -1110,17 +1128,25 @@ class Inkling2LoopTextModel(nn.Module):
             conv_mask,
             None,
             None,
+            visit_offset=loop_start,
+            tap_visits=pass0_taps,
         )
+        hidden_states, block_states = pass0_out[0], pass0_out[1]
+        for vid, tensor in zip(pass0_taps, pass0_out[2:]):
+            aux_captured[vid] = tensor
 
         # Subsequent passes can be wrapped in loop level activation checkpointing
         # to trade modest recomputation for constant VRAM across loop depths.
-        for _ in range(1, self.config.loop_num_passes):
+        for pass_idx in range(1, self.config.loop_num_passes):
             prev_blocks = block_states[..., num_pre_loop_blocks + 1 :, :]
             prev_hidden = hidden_states
+            v_off = loop_start + pass_idx * core_len
+            pass_taps = tuple(sorted(v for v in tap_set if v_off <= v < v_off + core_len))
             if self.config.loop_checkpointing and self.training:
-                hidden_states, block_states = torch_checkpoint(
-                    lambda ph, pb, pvb, pvh: self._run_loop_pass(
-                        ph, pb, position_ids, mask_map, dist_map, conv_mask, pvb, pvh
+                pass_out = torch_checkpoint(
+                    lambda ph, pb, pvb, pvh, vo=v_off, pt=pass_taps: self._run_loop_pass(
+                        ph, pb, position_ids, mask_map, dist_map, conv_mask, pvb, pvh,
+                        visit_offset=vo, tap_visits=pt,
                     ),
                     pre_loop_hidden,
                     pre_loop_blocks,
@@ -1129,7 +1155,7 @@ class Inkling2LoopTextModel(nn.Module):
                     use_reentrant=False,
                 )
             else:
-                hidden_states, block_states = self._run_loop_pass(
+                pass_out = self._run_loop_pass(
                     pre_loop_hidden,
                     pre_loop_blocks,
                     position_ids,
@@ -1138,10 +1164,19 @@ class Inkling2LoopTextModel(nn.Module):
                     conv_mask,
                     prev_blocks,
                     prev_hidden,
+                    visit_offset=v_off,
+                    tap_visits=pass_taps,
                 )
+            hidden_states, block_states = pass_out[0], pass_out[1]
+            for vid, tensor in zip(pass_taps, pass_out[2:]):
+                aux_captured[vid] = tensor
 
         # Suffix layers after the recurrent core.
-        for layer in self.layers[loop_end:]:
+        suffix_offset = loop_start + self.config.loop_num_passes * core_len
+        for idx, layer in enumerate(self.layers[loop_end:]):
+            visit_id = suffix_offset + idx
+            if visit_id in tap_set:
+                aux_captured[visit_id] = hidden_states
             new_hidden = self._run_layer(
                 layer,
                 hidden_states,
@@ -1157,7 +1192,13 @@ class Inkling2LoopTextModel(nn.Module):
             hidden_states = new_hidden
 
         hidden_states = self.final_input(block_states, hidden_states)[0]
-        return self.norm(hidden_states).to(inputs_embeds.dtype)
+        final_out = self.norm(hidden_states).to(inputs_embeds.dtype)
+        final_visit = self.config.total_effective_layers
+        if final_visit in tap_set:
+            aux_captured[final_visit] = final_out
+        if aux_layer_ids is not None:
+            return final_out, [aux_captured[v] for v in tap_order]
+        return final_out
 
 
 def _init_inkling2_module_weights(
@@ -1264,16 +1305,25 @@ class Inkling2LoopForCausalLM(nn.Module):
         position_ids: torch.LongTensor | None = None,
         labels: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor | None]:
-        hidden_states = self.model(
+        aux_layer_ids: list[int] | tuple[int, ...] | None = None,
+    ) -> dict[str, Any]:
+        model_out = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            aux_layer_ids=aux_layer_ids,
         )
+        if aux_layer_ids is not None:
+            hidden_states, aux_hidden_states = model_out
+        else:
+            hidden_states, aux_hidden_states = model_out, None
         logits = self.logit_softcap(self.lm_head(hidden_states).float())
         loss = _compute_softcapped_ce_loss(logits, labels) if labels is not None else None
-        return {"logits": logits, "loss": loss, "last_hidden_state": hidden_states}
+        out: dict[str, Any] = {"logits": logits, "loss": loss, "last_hidden_state": hidden_states}
+        if aux_hidden_states is not None:
+            out["aux_hidden_states"] = aux_hidden_states
+        return out
 
     def update_router_biases(self, gamma: float = 1e-3) -> None:
         """Apply auxiliary loss free MoE expert bias corrections from the latest routing counts."""
@@ -1340,6 +1390,7 @@ class Inkling2LoopModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        aux_layer_ids: list[int] | tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -1357,15 +1408,23 @@ class Inkling2LoopModel(nn.Module):
             image_mask = self._build_image_placeholder_mask(input_ids, inputs_embeds, image_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
-        last_hidden = self.language_model(
+        lm_out = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            aux_layer_ids=aux_layer_ids,
         )
-        return {
+        if aux_layer_ids is not None:
+            last_hidden, aux_hidden_states = lm_out
+        else:
+            last_hidden, aux_hidden_states = lm_out, None
+        res: dict[str, Any] = {
             "last_hidden_state": last_hidden,
             "image_outputs": image_outputs,
         }
+        if aux_hidden_states is not None:
+            res["aux_hidden_states"] = aux_hidden_states
+        return res
 
 
 class Inkling2LoopForConditionalGeneration(nn.Module):
@@ -1427,6 +1486,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         position_ids: torch.LongTensor | None = None,
         labels: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        aux_layer_ids: list[int] | tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         outputs = self.model(
             input_ids=input_ids,
@@ -1435,16 +1495,20 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            aux_layer_ids=aux_layer_ids,
         )
         hidden_states = outputs["last_hidden_state"]
         logits = self.logit_softcap(self.lm_head(hidden_states).float())
         loss = _compute_softcapped_ce_loss(logits, labels) if labels is not None else None
-        return {
+        out: dict[str, Any] = {
             "logits": logits,
             "loss": loss,
             "last_hidden_state": hidden_states,
             "image_outputs": outputs["image_outputs"],
         }
+        if "aux_hidden_states" in outputs:
+            out["aux_hidden_states"] = outputs["aux_hidden_states"]
+        return out
 
     def update_router_biases(self, gamma: float = 1e-3) -> None:
         _update_layers_router_biases(self.model.language_model.layers, gamma)
@@ -1454,12 +1518,12 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
 
     def num_parameters(self, effective_looped: bool = False) -> int:
         """Count physical parameters or expand loop weights by `loop_num_passes`."""
-        if not effective_looped:
-            return sum(p.numel() for p in self.parameters())
         total = sum(p.numel() for p in self.parameters())
+        if not effective_looped:
+            return total
         loop_params = sum(
             p.numel()
-            for layer in self.model.layers[
+            for layer in self.model.language_model.layers[
                 self.config.loop_layer_index_start : self.config.loop_layer_index_end
             ]
             for p in layer.parameters()

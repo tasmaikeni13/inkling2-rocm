@@ -134,6 +134,125 @@ class Inkling2VisionConfig:
 
 
 @dataclass
+class Inkling2DSparkConfig:
+    """Configuration for the DSpark multi-token prediction (MTP) draft module."""
+
+    hidden_size: int = 2304
+    num_hidden_layers: int = 3
+    num_attention_heads: int = 24
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    intermediate_size: int = 9216
+    max_position_embeddings: int = 1048576
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 1000000.0
+    local_layer_ids: list[int] = field(default_factory=lambda: [0, 2])
+    sliding_window_size: int = 1024
+    block_size: int = 8
+    markov_rank: int = 256
+    markov_head_type: str = "rnn_hidden"
+    target_layer_ids: list[int] = field(default_factory=lambda: [5, 23, 41, 48])
+    vocab_size: int = 201024
+    unpadded_vocab_size: int = 200058
+    final_logit_softcapping: float = 30.0
+    initializer_range: float = 0.02
+
+    def __post_init__(self) -> None:
+        if self.block_size < 2:
+            raise ValueError(f"block_size ({self.block_size}) must be >= 2")
+        if self.num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError("DSpark num_attention_heads must divide cleanly by num_key_value_heads")
+        if self.head_dim % 2 != 0:
+            raise ValueError("DSpark head_dim must be even")
+        if len(self.target_layer_ids) < 2:
+            raise ValueError("DSpark target_layer_ids must have at least 2 tap points")
+
+    @property
+    def num_speculative_tokens(self) -> int:
+        return self.block_size - 1
+
+    @property
+    def num_key_value_groups(self) -> int:
+        return self.num_attention_heads // self.num_key_value_heads
+
+    @classmethod
+    def from_hf_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        vocab_size: int = 201024,
+        unpadded_vocab_size: int = 200058,
+        final_logit_softcapping: float = 30.0,
+    ) -> "Inkling2DSparkConfig":
+        return cls(
+            hidden_size=int(raw.get("hidden_size", 2304)),
+            num_hidden_layers=int(raw.get("num_hidden_layers", 3)),
+            num_attention_heads=int(raw.get("num_attention_heads", 24)),
+            num_key_value_heads=int(raw.get("num_key_value_heads", 8)),
+            head_dim=int(raw.get("head_dim", 128)),
+            intermediate_size=int(raw.get("intermediate_size", 9216)),
+            max_position_embeddings=int(raw.get("max_position_embeddings", 1048576)),
+            rms_norm_eps=float(raw.get("rms_norm_eps", 1e-6)),
+            rope_theta=float(raw.get("rope_theta", 1000000.0)),
+            local_layer_ids=list(raw.get("local_layer_ids", [0, 2])),
+            sliding_window_size=int(raw.get("sliding_window_size", 1024)),
+            block_size=int(raw.get("block_size", 8)),
+            markov_rank=int(raw.get("markov_rank", 256)),
+            markov_head_type=str(raw.get("markov_head_type", "rnn_hidden")),
+            target_layer_ids=list(raw.get("target_layer_ids", [5, 23, 41, 48])),
+            vocab_size=vocab_size,
+            unpadded_vocab_size=unpadded_vocab_size,
+            final_logit_softcapping=final_logit_softcapping,
+        )
+
+    @classmethod
+    def for_text_config(
+        cls,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        total_effective_layers: int,
+        vocab_size: int,
+        unpadded_vocab_size: int,
+        sliding_window_size: int = 256,
+        max_position_embeddings: int = 4096,
+        block_size: int = 4,
+    ) -> "Inkling2DSparkConfig":
+        """Build a scaled-down DSpark draft config aligned with a proxy text decoder."""
+        if total_effective_layers >= 48 and hidden_size >= 2304:
+            return cls(
+                vocab_size=vocab_size,
+                unpadded_vocab_size=unpadded_vocab_size,
+            )
+        taps = sorted(
+            {
+                max(1, total_effective_layers // 5),
+                max(2, total_effective_layers // 2),
+                max(3, (4 * total_effective_layers) // 5),
+                total_effective_layers,
+            }
+        )
+        return cls(
+            hidden_size=hidden_size,
+            num_hidden_layers=2,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
+            head_dim=head_dim,
+            intermediate_size=hidden_size * 2,
+            max_position_embeddings=max_position_embeddings,
+            local_layer_ids=[0],
+            sliding_window_size=sliding_window_size,
+            block_size=block_size,
+            markov_rank=max(64, hidden_size // 4),
+            target_layer_ids=taps,
+            vocab_size=vocab_size,
+            unpadded_vocab_size=unpadded_vocab_size,
+        )
+
+
+@dataclass
 class Inkling2LoopConfig:
     """Architecture and training configuration for the Inkling-2-Mini text decoder.
 
@@ -207,10 +326,11 @@ class Inkling2LoopConfig:
     pad_token_id: int | None = None
     initializer_range: float = 0.02
 
-    # Multimodal vision tokens, optional ViT configuration, and selective freezing
+    # Multimodal vision tokens, optional ViT/MTP configuration, and selective freezing
     image_token_id: int = 200054
     image_marker_id: int = 200005
     vision_config: Inkling2VisionConfig | dict[str, Any] | None = None
+    mtp_config: Inkling2DSparkConfig | dict[str, Any] | None = None
     freeze_vision_tower: bool = False
     freeze_projector: bool = False
     freeze_decoder: bool = False
@@ -229,6 +349,13 @@ class Inkling2LoopConfig:
         if isinstance(self.vision_config, dict):
             self.vision_config = Inkling2VisionConfig.from_hf_dict(
                 self.vision_config, text_hidden_size=self.hidden_size
+            )
+        if isinstance(self.mtp_config, dict):
+            self.mtp_config = Inkling2DSparkConfig.from_hf_dict(
+                self.mtp_config,
+                vocab_size=self.vocab_size,
+                unpadded_vocab_size=self.unpadded_vocab_size,
+                final_logit_softcapping=self.final_logit_softcapping,
             )
         # Derive layer attention types (sliding local vs global full) when omitted,
         # aligning global layers with Attention Residual block boundaries by default.
@@ -372,11 +499,23 @@ class Inkling2LoopConfig:
             kwargs["vision_config"] = Inkling2VisionConfig.from_hf_dict(
                 raw["vision_config"], text_hidden_size=int(kwargs["hidden_size"])
             )
+        if "mtp_config" in raw and raw["mtp_config"] is not None:
+            kwargs["mtp_config"] = Inkling2DSparkConfig.from_hf_dict(
+                raw["mtp_config"],
+                vocab_size=int(kwargs["vocab_size"]),
+                unpadded_vocab_size=int(kwargs["unpadded_vocab_size"]),
+                final_logit_softcapping=float(kwargs["final_logit_softcapping"]),
+            )
         kwargs.update(overrides)
         return cls(**kwargs)
 
 
-def get_preset_config(name: str, multimodal: bool = False, **overrides: Any) -> Inkling2LoopConfig:
+def get_preset_config(
+    name: str,
+    multimodal: bool = False,
+    mtp: bool = False,
+    **overrides: Any,
+) -> Inkling2LoopConfig:
     """Return a named configuration preset with optional field overrides."""
     presets: dict[str, dict[str, Any]] = {
         "inkling2_mini": {},
@@ -465,4 +604,17 @@ def get_preset_config(name: str, multimodal: bool = False, **overrides: Any) -> 
     if multimodal and cfg.get("vision_config") is None:
         hidden_size = int(cfg.get("hidden_size", 2304))
         cfg["vision_config"] = Inkling2VisionConfig.for_text_config(hidden_size)
-    return Inkling2LoopConfig(**cfg)
+    out = Inkling2LoopConfig(**cfg)
+    if mtp and out.mtp_config is None:
+        out.mtp_config = Inkling2DSparkConfig.for_text_config(
+            hidden_size=out.hidden_size,
+            num_attention_heads=out.num_attention_heads,
+            num_key_value_heads=out.num_key_value_heads,
+            head_dim=out.head_dim,
+            total_effective_layers=out.total_effective_layers,
+            vocab_size=out.vocab_size,
+            unpadded_vocab_size=out.unpadded_vocab_size,
+            sliding_window_size=out.sliding_window_size,
+            max_position_embeddings=out.max_position_embeddings,
+        )
+    return out

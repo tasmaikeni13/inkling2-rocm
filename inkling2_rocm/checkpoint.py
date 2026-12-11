@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .config import Inkling2LoopConfig
+from .dspark import Inkling2DSparkModel, load_dspark_model
 from .model import (
     Inkling2LoopForCausalLM,
     Inkling2LoopForConditionalGeneration,
@@ -484,10 +485,11 @@ def load_inkling2_checkpoint(
     device: str | torch.device = "cuda:0",
     dtype: torch.dtype = torch.bfloat16,
     match_hf_dequant: bool = False,
+    load_mtp: bool = False,
     **config_overrides: Any,
 ) -> Inkling2LoopForCausalLM:
     """Load `thinkingmachines/Inkling-2-Mini` directly into `Inkling2LoopForCausalLM`."""
-    ckpt_dir = resolve_checkpoint_dir(repo_or_path)
+    ckpt_dir = resolve_checkpoint_dir(repo_or_path, include_mtp=load_mtp)
     config = Inkling2LoopConfig.from_hf_config(ckpt_dir / "config.json", **config_overrides)
 
     with torch.device("meta"):
@@ -504,6 +506,16 @@ def load_inkling2_checkpoint(
         text_prefix="model",
         vision_prefix=None,
     )
+    if load_mtp:
+        model.mtp = load_dspark_model(
+            ckpt_dir,
+            config,
+            lm_head_weight=model.lm_head.weight,
+            device=device,
+            dtype=dtype,
+        )
+    else:
+        model.mtp = None
     return model
 
 
@@ -512,10 +524,11 @@ def load_inkling2_multimodal_checkpoint(
     device: str | torch.device = "cuda:0",
     dtype: torch.dtype = torch.bfloat16,
     match_hf_dequant: bool = False,
+    load_mtp: bool = False,
     **config_overrides: Any,
 ) -> Inkling2LoopForConditionalGeneration:
     """Load vision encoder, 2x2 merger projector, and decoder into `Inkling2LoopForConditionalGeneration`."""
-    ckpt_dir = resolve_checkpoint_dir(repo_or_path)
+    ckpt_dir = resolve_checkpoint_dir(repo_or_path, include_mtp=load_mtp)
     config = Inkling2LoopConfig.from_hf_config(ckpt_dir / "config.json", **config_overrides)
 
     with torch.device("meta"):
@@ -533,4 +546,14 @@ def load_inkling2_multimodal_checkpoint(
         vision_prefix="model.vision_tower",
     )
     model.configure_trainable_components()
+    if load_mtp:
+        model.mtp = load_dspark_model(
+            ckpt_dir,
+            config,
+            lm_head_weight=model.lm_head.weight,
+            device=device,
+            dtype=dtype,
+        )
+    else:
+        model.mtp = None
     return model

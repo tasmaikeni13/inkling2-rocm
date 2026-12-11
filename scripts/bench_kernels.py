@@ -308,6 +308,10 @@ def main():
     args = parser.parse_args()
 
     load_hip_extension()
+    # Ensure global model dispatch remains disabled so Eager and torch.compile baselines never invoke HIP ops.
+    from inkling2_rocm.model import get_hip_ops
+
+    assert get_hip_ops() is None, "Global HIP ops must stay disabled during PyTorch baseline benchmarks"
     print(f"GPU: {torch.cuda.get_device_name(0)} | Peak HBM3: {MI300X_PEAK_BW_GBS:.0f} GB/s")
     print("=" * 130)
 

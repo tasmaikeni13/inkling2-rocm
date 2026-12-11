@@ -180,11 +180,20 @@ std::vector<torch::Tensor> block_attn_res_bwd(
     // Persistent workgroups store partial query gradients per CTA and reduce them afterwards
     // without atomic contention; the register cached path overwrites every element cleanly.
     int grid = static_cast<int>(std::min<int64_t>(N_tok, 608));
-    bool use_fast_reg = (bs_bf16 && p_bf16 && Q <= 2 && D <= 3072 && (D % 4 == 0) &&
+    bool ptr_aligned = (reinterpret_cast<uintptr_t>(do_f.data_ptr()) % 16 == 0) &&
+                       (reinterpret_cast<uintptr_t>(bs_c.data_ptr()) % 8 == 0) &&
+                       (reinterpret_cast<uintptr_t>(p_c.data_ptr()) % 8 == 0) &&
+                       (reinterpret_cast<uintptr_t>(q_f.data_ptr()) % 16 == 0) &&
+                       (reinterpret_cast<uintptr_t>(d_bs.data_ptr()) % 8 == 0) &&
+                       (reinterpret_cast<uintptr_t>(d_p.data_ptr()) % 8 == 0);
+    bool use_fast_reg = (bs_bf16 && p_bf16 && ptr_aligned && Q <= 2 && D <= 3072 && (D % 4 == 0) &&
                          ((M + 1) * D * 2 <= 49152));
     auto d_q_partial = use_fast_reg
         ? torch::empty({grid, Q, D}, q_f.options())
         : torch::zeros({grid, Q, D}, q_f.options());
+    if (use_fast_reg && (reinterpret_cast<uintptr_t>(d_q_partial.data_ptr()) % 16 != 0)) {
+        d_q_partial.zero_();
+    }
     auto stream = at::hip::getCurrentHIPStream().stream();
 
     launch_block_attn_res_bwd(

@@ -724,7 +724,14 @@ class BlockAttentionResidual(nn.Module):
         self.use_hip_kernels = config.use_hip_kernels
 
     def forward(self, block_states: torch.Tensor, partial_block_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "block_attn_res"):
+        if (
+            self.use_hip_kernels
+            and _HIP_OPS is not None
+            and hasattr(_HIP_OPS, "block_attn_res")
+            and block_states.is_cuda
+            and (block_states.shape[-2] + 1) <= 16
+            and self.num_queries <= 8
+        ):
             q_2d = self.query.view(self.num_queries, -1)
             out = _HIP_OPS.block_attn_res(block_states, partial_block_states, q_2d, self.eps)
             return out.unbind(-2)
@@ -750,7 +757,13 @@ class MessageAttentionResidual(nn.Module):
         loop_layer_idx: int,
     ) -> torch.Tensor:
         q = self.query[loop_layer_idx]
-        if self.use_hip_kernels and _HIP_OPS is not None and hasattr(_HIP_OPS, "block_attn_res"):
+        if (
+            self.use_hip_kernels
+            and _HIP_OPS is not None
+            and hasattr(_HIP_OPS, "block_attn_res")
+            and block_states.is_cuda
+            and (block_states.shape[-2] + 1) <= 16
+        ):
             return _HIP_OPS.block_attn_res(block_states, partial_block_states, q, self.eps)
         return _attn_res_pytorch(block_states, partial_block_states, q, self.eps)
 

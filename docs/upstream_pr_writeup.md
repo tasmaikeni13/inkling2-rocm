@@ -56,12 +56,23 @@ Notice that Accumulator `D` shares the exact `(m = grp*4 + r, n = col)` coordina
 
 ## 3. Measured MI300X Results
 
-| Kernel Benchmark (Fwd + Bwd) | Eager (ms) | `torch.compile` (ms) | HIP MFMA (ms) | vs Eager | vs `torch.compile` | Throughput |
+| Kernel Benchmark (Fwd + Bwd) | Eager (ms) | `torch.compile` (ms) | HIP (ms) | vs Eager | vs `torch.compile` | Throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `SinkRelBiasAttn (SWA=1024)` `B=4, 24:8, S=1024, D=128` | 7.603 | 5.636 | **2.944** | **2.58x** | **1.91x** | **30.67 TFLOP/s** |
-| `SinkRelBiasAttn (Full, R=1024)` `B=2, 24:8, S=2048, D=128` | 17.708 | 14.185 | **4.331** | **4.09x** | **3.28x** | **41.67 TFLOP/s** |
+| `SinkRelBiasAttn (SWA=1024)` `4x24:8x1024x128` | 7.464 | 5.647 | **3.010** | **2.48x** | **1.88x** | **29.99 TFLOP/s** |
+| `SinkRelBiasAttn (Full, R=1024)` `2x24:8x2048x128` | 17.588 | 14.079 | **4.548** | **3.87x** | **3.10x** | **39.68 TFLOP/s** |
+| `SinkAttn Packed (Full, doc_ids)` `1x24:8x2048x128` | 8.753 | 6.663 | **3.215** | **2.72x** | **2.07x** | `O(S)` VRAM |
+| `SinkAttn Packed (SWA, doc_ids)` `1x24:8x2048x128` | 8.771 | 6.640 | **2.098** | **4.18x** | **3.16x** | `O(S)` VRAM |
+| `SoftcapCE BF16` `512x200058` | 3.581 | 0.846 | **0.336** | **10.67x** | **2.52x** | **1831.6 GB/s** |
+| `DynamicShortConv1D` `2x2048x2304 H=8` | 2.149 | 0.684 | **0.334** | **6.43x** | **2.05x** | **285.6 GB/s** |
+| `ShortConv1D Packed3D` `2x2048x2304 K=4` | 0.951 | 0.324 | **0.301** | **3.16x** | **1.08x** | **313.5 GB/s** |
 
-Accumulating matrix products inside MFMA FP32 registers avoids intermediate BF16 truncation of attention weights and probabilities, matching a full FP32 attention oracle on the `26.4B` `Inkling-2-Mini` checkpoint (`min_cos_sim = 0.99844569` end to end, `min_cos_sim = 0.999363` across attention isolation, `100.00%` top 1 token agreement). In full model profiling (`proxy_medium` `B=4, S=1024`, AdamW), replacing the gather/scatter path brought routing and gather device time down from `115.1 ms` to `6.85 ms`, speeding up the entire step from `1269.86 ms` (Eager) and `1099.20 ms` (`torch.compile`) to **`968.38 ms`** while cutting peak VRAM from `163.03 GB` to **`107.59 GB`**.
+Accumulating matrix products inside MFMA FP32 registers avoids intermediate BF16 truncation of attention weights and probabilities, matching a full FP32 attention oracle on the `26.4B` `Inkling-2-Mini` checkpoint (`min_cos_sim = 0.99844569` end to end, `min_cos_sim = 0.999363` across attention isolation, `100.00%` top 1 token agreement).
+
+### Packed Sequence (`doc_ids`), Fused Softcap CE, and Dynamic Convolution Extensions
+
+1. **Zero-Leakage `doc_ids` Attention Barriers (`sink_relbias_attn.hip`)**: Passing optional `[B, S]` int32 `doc_ids` allows packed multi-document sequences (`document_ids` / `cu_seqlens`) to stay on the CDNA3 MFMA fast path instead of materializing `[B, H, S, S]` masks and triggering `GatherBackward0`/`scatter_add_`. On a full `26.4B` `Inkling-2-Mini` multimodal packed LoRA training step (`B=1, S=2048`), this cut step latency from `1659.03 ms` (`1234 tok/s`, `98.94 GB`) to **`1192.73 ms` (`1717 tok/s`, `79.48 GB`)** — eliminating `233.6 ms` of `GatherBackward0`/`scatter_add_` and saving `19.46 GB` of HBM3. On `proxy_medium` multimodal + packed + MTP (`B=2, S=1024`), step time improved from `923.86 ms` (`79.98 GB`) to **`844.75 ms` (`62.78 GB`)**.
+2. **Fused BF16 Softcap + Online Softmax + In-Place Backward (`softcap_ce.hip`)**: Operating directly on chunked `[M, V=200058]` BF16 GEMM outputs (`tanhf` softcapping + single-pass online softmax saving only `M`-length float32 `LSE` in forward, then overwriting BF16 logits in-place in backward) runs in **`0.336 ms`** per 512-token chunk (`2.52x` faster than `torch.compile`, `10.67x` faster than Eager) and speeds up full `[2048, 2304] -> 200058` chunked linear CE fwd+bwd from `49.51 ms` to `24.88 ms` while eliminating `[C, V]` FP32 logit buffers.
+3. **Fused Head-Grouped Dynamic & 3D Packed Short Convolution (`fused_loop_ops.hip`)**: Streaming `[B, S, C]` with warp-shuffle reductions across channels per head eliminates `F.unfold` intermediates, achieving **`0.334 ms`** (`2.05x` faster than `torch.compile`, `6.43x` faster than Eager) for `DynamicShortConv1D` and **`0.301 ms`** (`1.08x` faster than `torch.compile`) for 3D packed `[B, S, K]` causal `ShortConv1D`.
 
 ## 4. Standalone API
 
@@ -79,5 +90,6 @@ attn_out = sink_relbias_attention(
     k_mask,        # Optional [B, S] key validity mask
     sliding_window,# int (SWA) or None (full causal)
     scaling,       # head_dim ** -0.5
+    doc_ids=None,  # Optional [B, S] int document IDs (-1 for masked/padding tokens)
 )
 ```

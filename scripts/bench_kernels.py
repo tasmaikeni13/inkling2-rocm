@@ -21,11 +21,14 @@ from inkling2_rocm.checkpoint import (
 from inkling2_rocm.model import build_masks_and_distances, sink_attention_forward
 from inkling2_rocm.kernels import (
     block_attn_res as hip_block_attn_res,
+    dynamic_short_conv1d as hip_dynamic_short_conv1d,
     mxfp8_ste_fake_quant as hip_mxfp8_ste,
     nvfp4_dequantize as hip_nvfp4_dequant,
     nvfp4_ste_fake_quant as hip_nvfp4_ste,
     short_conv1d as hip_short_conv1d,
     sink_relbias_attention as hip_sink_relbias_attn,
+    softcap_ce_backward_inplace as hip_softcap_ce_bwd_inplace,
+    softcap_ce_forward as hip_softcap_ce_fwd,
     softcapped_swiglu_fused as hip_softcapped_swiglu_fused,
 )
 from inkling2_rocm.kernels.build import load_hip_extension
@@ -180,6 +183,151 @@ def bench_short_conv1d(B: int = 4, S: int = 1024, C: int = 1024, K: int = 3) -> 
     return _format_row("ShortConv1D (Fwd+Bwd)", f"{B}x{S}x{C} K={K}", e_ms, c_ms, h_ms, total_bytes)
 
 
+def bench_short_conv1d_packed3d(B: int = 2, S: int = 2048, C: int = 2304, K: int = 4) -> dict:
+    """Benchmark packed 3D `[B, S, K]` causal ShortConv1D forward+backward vs Eager & Compile."""
+    x = (torch.randn(B, S, C, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    w = (torch.randn(C, K, device="cuda", dtype=torch.float32) * 0.5).requires_grad_(True)
+    doc_ids = torch.cat([torch.zeros(B, S // 2, device="cuda", dtype=torch.long), torch.ones(B, S - S // 2, device="cuda", dtype=torch.long)], dim=1)
+    mask3d = torch.stack(
+        [doc_ids >= 0] + [(doc_ids >= 0) & (F.pad(doc_ids[:, :-lag], (lag, 0), value=-1) == doc_ids) for lag in range(1, K)],
+        dim=-1,
+    )
+    go = torch.randn(B, S, C, device="cuda", dtype=torch.bfloat16)
+    inv_scale = 1.0 / math.sqrt(K + 1)
+
+    def ref_fn(xin: torch.Tensor, win: torch.Tensor, m3: torch.Tensor) -> torch.Tensor:
+        xf = xin.float()
+        windows = F.pad(xf, (0, 0, K - 1, 0)).unfold(1, K, 1)
+        windows = windows * m3.flip(-1)[:, :, None, :].to(windows.dtype)
+        return (((windows * win.view(1, 1, C, K)).sum(-1) + xf) * inv_scale).to(xin.dtype)
+
+    comp_fn = torch.compile(ref_fn, dynamic=False)
+
+    def run_fn(fn):
+        x.grad = None
+        w.grad = None
+        y = fn(x, w, mask3d)
+        y.backward(go)
+
+    e_ms = _time_cuda_fn(lambda: run_fn(ref_fn), warmup=10, iters=30)
+    c_ms = _time_cuda_fn(lambda: run_fn(comp_fn), warmup=10, iters=30)
+    h_ms = _time_cuda_fn(lambda: run_fn(hip_short_conv1d), warmup=10, iters=30)
+    total_bytes = B * S * C * 2 * 5 + B * S * K * 2
+    return _format_row("ShortConv1D Packed3D (Fwd+Bwd)", f"{B}x{S}x{C} K={K}", e_ms, c_ms, h_ms, total_bytes)
+
+
+def bench_dynamic_short_conv1d(B: int = 2, S: int = 2048, C: int = 2304, H: int = 8, K: int = 4) -> dict:
+    """Benchmark head-grouped DynamicShortConv1D (fwd+bwd) vs Eager unfold and torch.compile."""
+    x = (torch.randn(B, S, C, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    sw = (torch.randn(K, C, device="cuda", dtype=torch.float32) * 0.3).requires_grad_(True)
+    dw = (torch.randn(B, S, H, K, device="cuda", dtype=torch.float32) * 0.3).requires_grad_(True)
+    go = torch.randn(B, S, C, device="cuda", dtype=torch.bfloat16)
+    inv_scale = 1.0 / math.sqrt(2 * K + 1)
+
+    def ref_fn(xin: torch.Tensor, swin: torch.Tensor, dwin: torch.Tensor) -> torch.Tensor:
+        xf = xin.float()
+        wt = swin.T.view(H, C // H, K) + dwin.unsqueeze(-2)
+        wins = F.pad(xf.transpose(1, 2), (K - 1, 0)).unfold(-1, K, 1).flip(-1).transpose(1, 2).reshape(*wt.shape)
+        return (((wins * wt).sum(-1).reshape(B, S, C) + xf) * inv_scale).to(xin.dtype)
+
+    comp_fn = torch.compile(ref_fn, dynamic=False)
+
+    def run_fn(fn):
+        x.grad = None
+        sw.grad = None
+        dw.grad = None
+        y = fn(x, sw, dw)
+        y.backward(go)
+
+    e_ms = _time_cuda_fn(lambda: run_fn(ref_fn), warmup=10, iters=30)
+    c_ms = _time_cuda_fn(lambda: run_fn(comp_fn), warmup=10, iters=30)
+    h_ms = _time_cuda_fn(lambda: run_fn(hip_dynamic_short_conv1d), warmup=10, iters=30)
+    total_bytes = B * S * C * 2 * 5 + B * S * H * K * 4 * 2
+    return _format_row("DynamicShortConv1D (Fwd+Bwd)", f"{B}x{S}x{C} H={H}", e_ms, c_ms, h_ms, total_bytes)
+
+
+def bench_softcap_ce(M: int = 512, V: int = 200058, softcap: float = 30.0) -> dict:
+    """Benchmark fused BF16 Softcap + Online Softmax + In-Place Cross-Entropy backward."""
+    raw = torch.randn(M, V, device="cuda", dtype=torch.bfloat16)
+    tgt = torch.randint(0, V, (M,), device="cuda", dtype=torch.long)
+    inv_cap = 1.0 / softcap
+    grad_scale = 1.0 / float(M)
+
+    def ref_fn():
+        rf = raw.float()
+        th = torch.tanh(rf * inv_cap)
+        nll = F.cross_entropy(softcap * th, tgt, reduction="sum")
+        rf2 = raw.float()
+        th2 = torch.tanh(rf2 * inv_cap)
+        p = F.softmax(softcap * th2, dim=-1)
+        p[torch.arange(M, device=raw.device), tgt] -= 1.0
+        p.mul_(grad_scale).mul_(1.0 - th2 * th2)
+        return p.to(torch.bfloat16), nll
+
+    comp_fn = torch.compile(ref_fn, dynamic=False)
+    buf = raw.clone()
+
+    def run_hip():
+        nll, lse = hip_softcap_ce_fwd(raw, tgt, softcap)
+        hip_softcap_ce_bwd_inplace(buf, tgt, lse, softcap, grad_scale)
+        return buf, nll
+
+    e_ms = _time_cuda_fn(ref_fn, warmup=10, iters=30)
+    c_ms = _time_cuda_fn(comp_fn, warmup=10, iters=30)
+    h_ms = _time_cuda_fn(run_hip, warmup=10, iters=30)
+    # Fwd reads raw BF16 once (M*V*2); Bwd inplace reads+writes BF16 once (2*M*V*2).
+    total_bytes = 3 * M * V * 2
+    return _format_row("SoftcapCE BF16 (Fwd+Bwd)", f"{M}x{V}", e_ms, c_ms, h_ms, total_bytes)
+
+
+def bench_sink_relbias_attn_packed(
+    B: int = 1, H_q: int = 24, H_kv: int = 8, S: int = 2048, D: int = 128, window: int | None = None, rel_ext: int = 1024
+) -> dict:
+    """Benchmark packed doc-isolated `sink_relbias_attention` vs materialized-mask PyTorch."""
+    q = (torch.randn(B, H_q, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    k = (torch.randn(B, H_kv, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    v = (torch.randn(B, H_kv, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    rel_logits = (torch.randn(B, H_q, S, rel_ext, device="cuda", dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    sinks = (torch.randn(B, H_q, S, 1, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    go = torch.randn(B, S, H_q, D, device="cuda", dtype=torch.bfloat16)
+    doc_ids = torch.cat([torch.zeros(B, S // 2, device="cuda", dtype=torch.long), torch.ones(B, S - S // 2, device="cuda", dtype=torch.long)], dim=1)
+
+    scaling = D**-0.5
+    win_arg = window if window is not None else S + 1
+    mask_map, dist_map, _ = build_masks_and_distances(S, q.device, q.dtype, win_arg, document_ids=doc_ids)
+    m_key = "full_attention" if window is None else "sliding_attention"
+    attn_mask = mask_map[m_key]
+    rel_dist = dist_map[m_key]
+    gather_idx = rel_dist.clamp(0, rel_ext - 1).expand(B, H_q, -1, -1)
+    zero_mask = (rel_dist < 0) | (rel_dist >= rel_ext)
+
+    def ref_fn(qin, kin, vin, relin, sinksin):
+        pos_bias = relin.gather(-1, gather_idx).masked_fill(zero_mask, 0.0)
+        return sink_attention_forward(
+            qin, kin, vin, H_q // H_kv, scaling, attention_mask=attn_mask, position_bias=pos_bias, sinks=sinksin
+        )
+
+    comp_fn = torch.compile(ref_fn)
+
+    def run_ref(fn):
+        q.grad = k.grad = v.grad = rel_logits.grad = sinks.grad = None
+        y = fn(q, k, v, rel_logits, sinks)
+        y.backward(go)
+
+    def run_hip():
+        q.grad = k.grad = v.grad = rel_logits.grad = sinks.grad = None
+        y = hip_sink_relbias_attn(q, k, v, rel_logits, sinks, None, window, scaling, doc_ids=doc_ids)
+        y.backward(go)
+
+    e_ms = _time_cuda_fn(lambda: run_ref(ref_fn), warmup=6, iters=20)
+    c_ms = _time_cuda_fn(lambda: run_ref(comp_fn), warmup=6, iters=20)
+    h_ms = _time_cuda_fn(run_hip, warmup=6, iters=20)
+    rel_bytes = B * H_q * S * min(S, rel_ext) * 2
+    total_bytes = 3 * (B * H_q * S * D * 2) + 2 * (2 * B * H_kv * S * D * 2) + 2 * (B * H_q * S * D * 2) + 2 * rel_bytes
+    label = f"SinkAttn Packed ({'SWA' if window else 'Full'})"
+    return _format_row(label, f"{B}x{H_q}:{H_kv}x{S}x{D}", e_ms, c_ms, h_ms, total_bytes)
+
+
 def bench_nvfp4_dequant() -> dict:
     """Benchmark full layer (128 experts) NVFP4 to BF16 weight unpacking."""
     E, R, C = 128, 2304, 1152
@@ -318,11 +466,16 @@ def main():
     results = []
     results.append(bench_sink_relbias_attn(B=4, H_q=24, H_kv=8, S=1024, D=128, window=1024, rel_ext=1024))
     results.append(bench_sink_relbias_attn(B=2, H_q=24, H_kv=8, S=2048, D=128, window=None, rel_ext=1024))
+    results.append(bench_sink_relbias_attn_packed(B=1, H_q=24, H_kv=8, S=2048, D=128, window=None, rel_ext=1024))
+    results.append(bench_sink_relbias_attn_packed(B=1, H_q=24, H_kv=8, S=2048, D=128, window=1024, rel_ext=1024))
+    results.append(bench_softcap_ce(M=512, V=200058, softcap=30.0))
     results.append(bench_softcapped_swiglu())
     results.append(bench_block_attn_res(B=4, S=1024, M=4, Q=1, D=2304))
     results.append(bench_block_attn_res(B=4, S=1024, M=3, Q=2, D=2304))
     results.append(bench_short_conv1d(B=4, S=1024, C=1024, K=3))
     results.append(bench_short_conv1d(B=4, S=1024, C=2304, K=3))
+    results.append(bench_short_conv1d_packed3d(B=2, S=2048, C=2304, K=4))
+    results.append(bench_dynamic_short_conv1d(B=2, S=2048, C=2304, H=8, K=4))
     results.append(bench_nvfp4_dequant())
     results.append(bench_nvfp4_ste())
     results.append(bench_mxfp8_ste())

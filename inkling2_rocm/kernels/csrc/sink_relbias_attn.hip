@@ -152,6 +152,7 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
     const TRel* __restrict__ rel_logits,     // [B, H_q, S, R] or nullptr
     const TSink* __restrict__ sinks,         // [B, H_q, S]
     const uint8_t* __restrict__ k_mask,      // [B, S] or nullptr
+    const int32_t* __restrict__ doc_ids,     // [B, S] or nullptr
     uint16_t* __restrict__ O,                // [B, S, H_q, D] output written directly in token major layout
     float* __restrict__ LSE,                 // [B, H_q, S]
     int B,
@@ -232,6 +233,8 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
         ? (rel_logits + (q_head_off + q_glob) * R)
         : nullptr;
     const uint8_t* km_b = (k_mask != nullptr) ? (k_mask + static_cast<int64_t>(b) * S) : nullptr;
+    const int32_t* doc_b = (doc_ids != nullptr) ? (doc_ids + static_cast<int64_t>(b) * S) : nullptr;
+    int doc_q = (doc_b != nullptr && q_valid) ? doc_b[q_glob] : 0;
 
     for (int k0 = k_start; k0 < k_end; k0 += Bc) {
         int valid_k_rows = min(Bc, S - k0);
@@ -267,7 +270,8 @@ __global__ void __launch_bounds__(256) sink_relbias_attn_fwd_kernel(
                 int dist = q_glob - kg;
                 bool ok = q_valid && (kg < S) && (dist >= 0) &&
                           (window <= 0 || dist < window) &&
-                          (km_b == nullptr || km_b[kg] != 0);
+                          (km_b == nullptr || km_b[kg] != 0) &&
+                          (doc_b == nullptr || (doc_q >= 0 && doc_b[kg] == doc_q));
                 if (ok) {
                     float s = st[kb][r] * attn_scale;
                     if (rel_q_ptr != nullptr && dist < R) {
@@ -432,6 +436,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
     const float* __restrict__ LSE,           // [B, H_q, S]
     const float* __restrict__ D_in,          // [B, H_q, S]
     const uint8_t* __restrict__ k_mask,      // [B, S] or nullptr
+    const int32_t* __restrict__ doc_ids,     // [B, S] or nullptr
     uint16_t* __restrict__ dQ,               // [B, H_q, S, D]
     TRel* __restrict__ d_rel_logits,         // [B, H_q, S, R] or nullptr (prezeroed)
     int B,
@@ -515,6 +520,8 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
         ? (d_rel_logits + (q_head_off + q_glob) * R)
         : nullptr;
     const uint8_t* km_b = (k_mask != nullptr) ? (k_mask + static_cast<int64_t>(b) * S) : nullptr;
+    const int32_t* doc_b = (doc_ids != nullptr) ? (doc_ids + static_cast<int64_t>(b) * S) : nullptr;
+    int doc_q = (doc_b != nullptr && q_valid) ? doc_b[q_glob] : 0;
 
     for (int k0 = k_start; k0 < k_end; k0 += Bc) {
         int valid_k_rows = min(Bc, S - k0);
@@ -556,7 +563,8 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dq_kernel(
                 int dist = q_glob - kg;
                 bool ok = q_valid && (kg < S) && (dist >= 0) &&
                           (window <= 0 || dist < window) &&
-                          (km_b == nullptr || km_b[kg] != 0);
+                          (km_b == nullptr || km_b[kg] != 0) &&
+                          (doc_b == nullptr || (doc_q >= 0 && doc_b[kg] == doc_q));
                 if (ok) {
                     float s = st[kb][r] * attn_scale;
                     if (rel_q_ptr != nullptr && dist < R) {
@@ -632,6 +640,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
     const float* __restrict__ LSE,           // [B, H_q, S]
     const float* __restrict__ D_in,          // [B, H_q, S]
     const uint8_t* __restrict__ k_mask,      // [B, S] or nullptr
+    const int32_t* __restrict__ doc_ids,     // [B, S] or nullptr
     uint16_t* __restrict__ dK,               // [B, H_kv, S, D]
     uint16_t* __restrict__ dV,               // [B, H_kv, S, D]
     int B,
@@ -664,7 +673,10 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
 
     int k0_w = k0 + wid * 16;
     int k_glob = k0_w + col;
-    bool k_valid = (k_glob < S) && (k_mask == nullptr || k_mask[static_cast<int64_t>(b) * S + k_glob] != 0);
+    const int32_t* doc_b = (doc_ids != nullptr) ? (doc_ids + static_cast<int64_t>(b) * S) : nullptr;
+    int doc_k = (doc_b != nullptr && k_glob < S) ? doc_b[k_glob] : 0;
+    bool k_valid = (k_glob < S) && (k_mask == nullptr || k_mask[static_cast<int64_t>(b) * S + k_glob] != 0) &&
+                   (doc_b == nullptr || doc_k >= 0);
 
     int64_t kv_head_off = (static_cast<int64_t>(b) * H_kv + h_kv) * S;
 
@@ -701,6 +713,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
             uint16_t dO[Bq * D_PAD];
             float LSE[Bq];
             float D[Bq];
+            int doc_id[Bq];
         } loop;
         uint16_t out[Bc * D_PAD];
     };
@@ -709,6 +722,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
     uint16_t* lds_dO = smem.loop.dO;
     float* lds_LSE = smem.loop.LSE;
     float* lds_D = smem.loop.D;
+    int* lds_doc = smem.loop.doc_id;
 
     int q_start = (k0 / Bq) * Bq;
     int q_end = (window > 0) ? min(S, k0 + Bc - 1 + window) : S;
@@ -729,6 +743,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
                 int ql = threadIdx.x;
                 lds_LSE[ql] = (ql < valid_q_rows) ? LSE[q_head_off + q0 + ql] : 0.0f;
                 lds_D[ql] = (ql < valid_q_rows) ? D_in[q_head_off + q0 + ql] : 0.0f;
+                lds_doc[ql] = (doc_b != nullptr && ql < valid_q_rows) ? doc_b[q0 + ql] : -1;
             }
             __syncthreads();
 
@@ -756,7 +771,8 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
                     int ql = q_base_lds + grp * 4 + r;
                     int qg = q0 + ql;
                     int dist = qg - k_glob;
-                    bool ok = k_valid && (qg < S) && (dist >= 0) && (window <= 0 || dist < window);
+                    bool ok = k_valid && (qg < S) && (dist >= 0) && (window <= 0 || dist < window) &&
+                              (doc_b == nullptr || lds_doc[ql] == doc_k);
                     if (ok) {
                         float s = s_acc[r] * attn_scale;
                         if (rel_logits != nullptr && dist < R) {
@@ -848,7 +864,7 @@ __global__ void __launch_bounds__(256) sink_relbias_bwd_dkdv_kernel(
 template <int HEAD_DIM>
 void dispatch_sink_relbias_fwd(
     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
-    const void* rel_logits, const void* sinks, const uint8_t* k_mask,
+    const void* rel_logits, const void* sinks, const uint8_t* k_mask, const int32_t* doc_ids,
     uint16_t* O, float* LSE,
     int B, int H_q, int H_kv, int S, int R, int window, float attn_scale,
     bool rel_bf16, bool sink_bf16, hipStream_t stream
@@ -857,25 +873,25 @@ void dispatch_sink_relbias_fwd(
     if (rel_bf16 && sink_bf16) {
         sink_relbias_attn_fwd_kernel<HEAD_DIM, uint16_t, uint16_t><<<grid, 256, 0, stream>>>(
             Q, K, V, reinterpret_cast<const uint16_t*>(rel_logits), reinterpret_cast<const uint16_t*>(sinks),
-            k_mask, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
+            k_mask, doc_ids, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
     } else if (rel_bf16 && !sink_bf16) {
         sink_relbias_attn_fwd_kernel<HEAD_DIM, uint16_t, float><<<grid, 256, 0, stream>>>(
             Q, K, V, reinterpret_cast<const uint16_t*>(rel_logits), reinterpret_cast<const float*>(sinks),
-            k_mask, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
+            k_mask, doc_ids, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
     } else if (!rel_bf16 && sink_bf16) {
         sink_relbias_attn_fwd_kernel<HEAD_DIM, float, uint16_t><<<grid, 256, 0, stream>>>(
             Q, K, V, reinterpret_cast<const float*>(rel_logits), reinterpret_cast<const uint16_t*>(sinks),
-            k_mask, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
+            k_mask, doc_ids, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
     } else {
         sink_relbias_attn_fwd_kernel<HEAD_DIM, float, float><<<grid, 256, 0, stream>>>(
             Q, K, V, reinterpret_cast<const float*>(rel_logits), reinterpret_cast<const float*>(sinks),
-            k_mask, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
+            k_mask, doc_ids, O, LSE, B, H_q, H_kv, S, R, window, attn_scale);
     }
 }
 
 void launch_sink_relbias_attn_fwd(
     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
-    const void* rel_logits, const void* sinks, const uint8_t* k_mask,
+    const void* rel_logits, const void* sinks, const uint8_t* k_mask, const int32_t* doc_ids,
     uint16_t* O, float* LSE,
     int B, int H_q, int H_kv, int S, int D, int R, int window, float attn_scale,
     bool rel_bf16, bool sink_bf16, hipStream_t stream
@@ -883,11 +899,11 @@ void launch_sink_relbias_attn_fwd(
     if (B == 0 || S == 0 || H_q == 0) return;
     if (D == 128) {
         dispatch_sink_relbias_fwd<128>(
-            Q, K, V, rel_logits, sinks, k_mask, O, LSE,
+            Q, K, V, rel_logits, sinks, k_mask, doc_ids, O, LSE,
             B, H_q, H_kv, S, R, window, attn_scale, rel_bf16, sink_bf16, stream);
     } else if (D == 64) {
         dispatch_sink_relbias_fwd<64>(
-            Q, K, V, rel_logits, sinks, k_mask, O, LSE,
+            Q, K, V, rel_logits, sinks, k_mask, doc_ids, O, LSE,
             B, H_q, H_kv, S, R, window, attn_scale, rel_bf16, sink_bf16, stream);
     }
 }
@@ -896,7 +912,7 @@ template <int HEAD_DIM>
 void dispatch_sink_relbias_bwd(
     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
     const uint16_t* O, const uint16_t* dO,
-    const void* rel_logits, const void* sinks, const float* LSE, const uint8_t* k_mask,
+    const void* rel_logits, const void* sinks, const float* LSE, const uint8_t* k_mask, const int32_t* doc_ids,
     uint16_t* dQ, uint16_t* dK, uint16_t* dV,
     void* d_rel_logits, void* d_sinks, float* D_buf,
     int B, int H_q, int H_kv, int S, int R, int window, float attn_scale,
@@ -919,22 +935,22 @@ void dispatch_sink_relbias_bwd(
     if (rel_bf16) {
         sink_relbias_bwd_dq_kernel<HEAD_DIM, uint16_t><<<grid_dq, 256, 0, stream>>>(
             Q, K, V, dO,
-            reinterpret_cast<const uint16_t*>(rel_logits), LSE, D_buf, k_mask,
+            reinterpret_cast<const uint16_t*>(rel_logits), LSE, D_buf, k_mask, doc_ids,
             dQ, reinterpret_cast<uint16_t*>(d_rel_logits),
             B, H_q, H_kv, S, R, window, attn_scale);
         sink_relbias_bwd_dkdv_kernel<HEAD_DIM, uint16_t><<<grid_dkdv, 256, 0, stream>>>(
             Q, K, V, dO,
-            reinterpret_cast<const uint16_t*>(rel_logits), LSE, D_buf, k_mask,
+            reinterpret_cast<const uint16_t*>(rel_logits), LSE, D_buf, k_mask, doc_ids,
             dK, dV, B, H_q, H_kv, S, R, window, attn_scale);
     } else {
         sink_relbias_bwd_dq_kernel<HEAD_DIM, float><<<grid_dq, 256, 0, stream>>>(
             Q, K, V, dO,
-            reinterpret_cast<const float*>(rel_logits), LSE, D_buf, k_mask,
+            reinterpret_cast<const float*>(rel_logits), LSE, D_buf, k_mask, doc_ids,
             dQ, reinterpret_cast<float*>(d_rel_logits),
             B, H_q, H_kv, S, R, window, attn_scale);
         sink_relbias_bwd_dkdv_kernel<HEAD_DIM, float><<<grid_dkdv, 256, 0, stream>>>(
             Q, K, V, dO,
-            reinterpret_cast<const float*>(rel_logits), LSE, D_buf, k_mask,
+            reinterpret_cast<const float*>(rel_logits), LSE, D_buf, k_mask, doc_ids,
             dK, dV, B, H_q, H_kv, S, R, window, attn_scale);
     }
 }
@@ -942,7 +958,7 @@ void dispatch_sink_relbias_bwd(
 void launch_sink_relbias_attn_bwd(
     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
     const uint16_t* O, const uint16_t* dO,
-    const void* rel_logits, const void* sinks, const float* LSE, const uint8_t* k_mask,
+    const void* rel_logits, const void* sinks, const float* LSE, const uint8_t* k_mask, const int32_t* doc_ids,
     uint16_t* dQ, uint16_t* dK, uint16_t* dV,
     void* d_rel_logits, void* d_sinks, float* D_buf,
     int B, int H_q, int H_kv, int S, int D, int R, int window, float attn_scale,
@@ -951,11 +967,11 @@ void launch_sink_relbias_attn_bwd(
     if (B == 0 || S == 0 || H_q == 0) return;
     if (D == 128) {
         dispatch_sink_relbias_bwd<128>(
-            Q, K, V, O, dO, rel_logits, sinks, LSE, k_mask, dQ, dK, dV, d_rel_logits, d_sinks, D_buf,
+            Q, K, V, O, dO, rel_logits, sinks, LSE, k_mask, doc_ids, dQ, dK, dV, d_rel_logits, d_sinks, D_buf,
             B, H_q, H_kv, S, R, window, attn_scale, rel_bf16, sink_bf16, stream);
     } else if (D == 64) {
         dispatch_sink_relbias_bwd<64>(
-            Q, K, V, O, dO, rel_logits, sinks, LSE, k_mask, dQ, dK, dV, d_rel_logits, d_sinks, D_buf,
+            Q, K, V, O, dO, rel_logits, sinks, LSE, k_mask, doc_ids, dQ, dK, dV, d_rel_logits, d_sinks, D_buf,
             B, H_q, H_kv, S, R, window, attn_scale, rel_bf16, sink_bf16, stream);
     }
 }

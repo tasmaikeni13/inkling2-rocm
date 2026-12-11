@@ -1118,18 +1118,31 @@ void launch_block_attn_res_bwd(
 
 constexpr int MAX_CONV_K = 8;
 constexpr int CONV_FWD_TILE_S = 8;
-constexpr int CONV_BWD_TILE_S = 16;
+constexpr int CONV_BWD_TILE_S = 32;
+
+__device__ __forceinline__ uint32_t load_mask4_packed(const uint8_t* mask, int64_t row_idx, int K) {
+    if (K == 4 && (reinterpret_cast<uintptr_t>(mask) & 3u) == 0u) {
+        return reinterpret_cast<const uint32_t*>(mask)[row_idx];
+    }
+    uint32_t packed = 0u;
+    const uint8_t* p = mask + row_idx * K;
+    for (int i = 0; i < K && i < 4; ++i) {
+        if (p[i] != 0) packed |= (1u << (i * 8));
+    }
+    return packed;
+}
 
 __global__ void short_conv1d_fwd_bf16_vec4_kernel(
     const uint64_t* __restrict__ x,   // [B, S, C / 4]
     const float* __restrict__ w,      // [C, K]
-    const uint8_t* __restrict__ mask, // [B, S] or nullptr
+    const uint8_t* __restrict__ mask, // [B, S] or [B, S, K] or nullptr
     uint64_t* __restrict__ out,       // [B, S, C / 4]
     int B,
     int S,
     int C4,
     int K,
-    float inv_scale
+    float inv_scale,
+    bool mask_ndim3
 ) {
     int c4 = blockIdx.x * blockDim.x + threadIdx.x;
     int s0 = blockIdx.y * CONV_FWD_TILE_S;
@@ -1143,12 +1156,14 @@ __global__ void short_conv1d_fwd_bf16_vec4_kernel(
         for (int j = 0; j < K; ++j) w_reg[ch][j] = w[(c + ch) * K + j];
     }
 
-    // Prime the rolling register buffer with the K minus 1 masked history tokens preceding s0.
+    // Prime the rolling register buffer with the K minus 1 history tokens preceding s0.
+    // For 2D masks, padded inputs stay zeroed across all later taps; for 3D packed doc masks,
+    // keep raw history and gate each tap edge individually by mask[b, s, (K - 1 - j)].
     float hist[MAX_CONV_K][4];
     for (int j = 0; j < K - 1; ++j) {
         int src_s = s0 - (K - 1) + j;
-        bool valid = (src_s >= 0) && (mask == nullptr || mask[b * S + src_s] != 0);
-        if (valid) {
+        bool load_ok = (src_s >= 0) && (mask_ndim3 || mask == nullptr || mask[b * S + src_s] != 0);
+        if (load_ok) {
             uint64_t v4 = x[(static_cast<int64_t>(b) * S + src_s) * C4 + c4];
             hist[j][0] = bf16_to_f32(static_cast<uint16_t>(v4 & 0xFFFFu));
             hist[j][1] = bf16_to_f32(static_cast<uint16_t>((v4 >> 16) & 0xFFFFu));
@@ -1170,16 +1185,24 @@ __global__ void short_conv1d_fwd_bf16_vec4_kernel(
         float res1 = bf16_to_f32(static_cast<uint16_t>((v4 >> 16) & 0xFFFFu));
         float res2 = bf16_to_f32(static_cast<uint16_t>((v4 >> 32) & 0xFFFFu));
         float res3 = bf16_to_f32(static_cast<uint16_t>((v4 >> 48) & 0xFFFFu));
-        bool valid_s = (mask == nullptr) || (mask[b * S + s] != 0);
 
-        // Residual skip uses raw unmasked x[s], whereas convolution taps zero out padded positions.
-        hist[K - 1][0] = valid_s ? res0 : 0.0f;
-        hist[K - 1][1] = valid_s ? res1 : 0.0f;
-        hist[K - 1][2] = valid_s ? res2 : 0.0f;
-        hist[K - 1][3] = valid_s ? res3 : 0.0f;
+        bool valid_2d = mask_ndim3 || (mask == nullptr) || (mask[b * S + s] != 0);
+        hist[K - 1][0] = valid_2d ? res0 : 0.0f;
+        hist[K - 1][1] = valid_2d ? res1 : 0.0f;
+        hist[K - 1][2] = valid_2d ? res2 : 0.0f;
+        hist[K - 1][3] = valid_2d ? res3 : 0.0f;
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t m_packed = (mask_ndim3 && mask != nullptr && K <= 4)
+            ? load_mask4_packed(mask, static_cast<int64_t>(b) * S + s, K)
+            : 0xFFFFFFFFu;
+        const uint8_t* row_m3 = (mask_ndim3 && mask != nullptr && K > 4) ? (mask + (static_cast<int64_t>(b) * S + s) * K) : nullptr;
         for (int j = 0; j < K; ++j) {
+            int lag = (K - 1) - j;
+            if (mask_ndim3 && mask != nullptr) {
+                bool ok = (K <= 4) ? (((m_packed >> (lag * 8)) & 0xFFu) != 0u) : (row_m3[lag] != 0u);
+                if (!ok) continue;
+            }
             #pragma unroll
             for (int ch = 0; ch < 4; ++ch) acc[ch] += hist[j][ch] * w_reg[ch][j];
         }
@@ -1205,14 +1228,15 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
     const uint64_t* __restrict__ grad_out, // [B, S, C / 4]
     const uint64_t* __restrict__ x,        // [B, S, C / 4]
     const float* __restrict__ w,           // [C, K]
-    const uint8_t* __restrict__ mask,      // [B, S] or nullptr
+    const uint8_t* __restrict__ mask,      // [B, S] or [B, S, K] or nullptr
     uint64_t* __restrict__ grad_x,         // [B, S, C / 4]
     float* __restrict__ grad_w,            // [C, K]
     int B,
     int S,
     int C4,
     int K,
-    float inv_scale
+    float inv_scale,
+    bool mask_ndim3
 ) {
     int c4 = blockIdx.x * blockDim.x + threadIdx.x;
     int s0 = blockIdx.y * CONV_BWD_TILE_S;
@@ -1231,8 +1255,8 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
     }
 
     int64_t batch_off = static_cast<int64_t>(b) * S * C4 + c4;
-    // Rolling window go_win[r] caches scaled downstream gradient grad_out[s + r] * inv_scale.
     float go_win[MAX_CONV_K][4];
+    uint32_t m4_win[MAX_CONV_K];
     for (int r = 0; r < K - 1; ++r) {
         int rs = s0 + r;
         if (rs < S) {
@@ -1241,9 +1265,13 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
             go_win[r][1] = bf16_to_f32(static_cast<uint16_t>((g4 >> 16) & 0xFFFFu)) * inv_scale;
             go_win[r][2] = bf16_to_f32(static_cast<uint16_t>((g4 >> 32) & 0xFFFFu)) * inv_scale;
             go_win[r][3] = bf16_to_f32(static_cast<uint16_t>((g4 >> 48) & 0xFFFFu)) * inv_scale;
+            m4_win[r] = (mask_ndim3 && mask != nullptr && K <= 4)
+                ? load_mask4_packed(mask, static_cast<int64_t>(b) * S + rs, K)
+                : 0xFFFFFFFFu;
         } else {
             #pragma unroll
             for (int ch = 0; ch < 4; ++ch) go_win[r][ch] = 0.0f;
+            m4_win[r] = 0u;
         }
     }
 
@@ -1258,17 +1286,21 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
             go_win[K - 1][1] = bf16_to_f32(static_cast<uint16_t>((g4 >> 16) & 0xFFFFu)) * inv_scale;
             go_win[K - 1][2] = bf16_to_f32(static_cast<uint16_t>((g4 >> 32) & 0xFFFFu)) * inv_scale;
             go_win[K - 1][3] = bf16_to_f32(static_cast<uint16_t>((g4 >> 48) & 0xFFFFu)) * inv_scale;
+            m4_win[K - 1] = (mask_ndim3 && mask != nullptr && K <= 4)
+                ? load_mask4_packed(mask, static_cast<int64_t>(b) * S + tail_s, K)
+                : 0xFFFFFFFFu;
         } else {
             #pragma unroll
             for (int ch = 0; ch < 4; ++ch) go_win[K - 1][ch] = 0.0f;
+            m4_win[K - 1] = 0u;
         }
 
-        bool valid_s = (mask == nullptr) || (mask[b * S + s] != 0);
+        bool valid_2d = mask_ndim3 || (mask == nullptr) || (mask[b * S + s] != 0);
         float dx[4];
         #pragma unroll
         for (int ch = 0; ch < 4; ++ch) dx[ch] = go_win[0][ch];
 
-        if (valid_s) {
+        if (valid_2d) {
             uint64_t x4 = x[batch_off + static_cast<int64_t>(s) * C4];
             float xv[4];
             xv[0] = bf16_to_f32(static_cast<uint16_t>(x4 & 0xFFFFu));
@@ -1276,9 +1308,16 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
             xv[2] = bf16_to_f32(static_cast<uint16_t>((x4 >> 32) & 0xFFFFu));
             xv[3] = bf16_to_f32(static_cast<uint16_t>((x4 >> 48) & 0xFFFFu));
 
-            // Causal filter tap j multiplies position s + (K - 1 - j) in the transpose convolution.
             for (int j = 0; j < K; ++j) {
                 int lag = (K - 1) - j;
+                int fut_s = s + lag;
+                if (fut_s >= S) continue;
+                if (mask_ndim3 && mask != nullptr) {
+                    bool edge_ok = (K <= 4)
+                        ? (((m4_win[lag] >> (lag * 8)) & 0xFFu) != 0u)
+                        : (mask[(static_cast<int64_t>(b) * S + fut_s) * K + lag] != 0);
+                    if (!edge_ok) continue;
+                }
                 #pragma unroll
                 for (int ch = 0; ch < 4; ++ch) {
                     float gf = go_win[lag][ch];
@@ -1301,10 +1340,10 @@ __global__ void short_conv1d_bwd_bf16_vec4_kernel(
         for (int r = 0; r < K - 1; ++r) {
             #pragma unroll
             for (int ch = 0; ch < 4; ++ch) go_win[r][ch] = go_win[r + 1][ch];
+            m4_win[r] = m4_win[r + 1];
         }
     }
 
-    // Accumulate weight gradients across sequence tiles safely into [C, K].
     #pragma unroll
     for (int ch = 0; ch < 4; ++ch) {
         for (int j = 0; j < K; ++j) {
@@ -1317,13 +1356,14 @@ template <typename T>
 __global__ void short_conv1d_fwd_kernel(
     const T* __restrict__ x,          // [B, S, C]
     const float* __restrict__ w,      // [C, K]
-    const uint8_t* __restrict__ mask, // [B, S] or nullptr
+    const uint8_t* __restrict__ mask, // [B, S] or [B, S, K] or nullptr
     T* __restrict__ out,              // [B, S, C]
     int B,
     int S,
     int C,
     int K,
-    float inv_scale
+    float inv_scale,
+    bool mask_ndim3
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     int s = blockIdx.y;
@@ -1337,7 +1377,8 @@ __global__ void short_conv1d_fwd_kernel(
         int lag = (K - 1) - j;
         int src_s = s - lag;
         if (src_s >= 0) {
-            bool valid = (mask == nullptr) || (mask[b * S + src_s] != 0);
+            bool valid = (mask == nullptr) ||
+                         (mask_ndim3 ? (mask[(static_cast<int64_t>(b) * S + s) * K + lag] != 0) : (mask[b * S + src_s] != 0));
             if (valid) {
                 float xv = load_elem(&x[(static_cast<int64_t>(b) * S + src_s) * C + c]);
                 acc += xv * w[c * K + j];
@@ -1352,14 +1393,15 @@ __global__ void short_conv1d_bwd_kernel(
     const T* __restrict__ grad_out,   // [B, S, C]
     const T* __restrict__ x,          // [B, S, C]
     const float* __restrict__ w,      // [C, K]
-    const uint8_t* __restrict__ mask, // [B, S] or nullptr
+    const uint8_t* __restrict__ mask, // [B, S] or [B, S, K] or nullptr
     T* __restrict__ grad_x,           // [B, S, C]
     float* __restrict__ grad_w,       // [C, K] (prezeroed)
     int B,
     int S,
     int C,
     int K,
-    float inv_scale
+    float inv_scale,
+    bool mask_ndim3
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     int s0 = blockIdx.y * CONV_BWD_TILE_S;
@@ -1377,17 +1419,18 @@ __global__ void short_conv1d_bwd_kernel(
     for (int t = 0; t < CONV_BWD_TILE_S; ++t) {
         int s = s0 + t;
         if (s >= S) break;
-        bool valid_s = (mask == nullptr) || (mask[b * S + s] != 0);
+        bool valid_2d = mask_ndim3 || (mask == nullptr) || (mask[b * S + s] != 0);
         float go_s = load_elem(&grad_out[batch_off + static_cast<int64_t>(s) * C]) * inv_scale;
-        float xs = valid_s ? load_elem(&x[batch_off + static_cast<int64_t>(s) * C]) : 0.0f;
+        float xs = valid_2d ? load_elem(&x[batch_off + static_cast<int64_t>(s) * C]) : 0.0f;
 
         float dx_conv = 0.0f;
         for (int j = 0; j < K; ++j) {
             int lag = (K - 1) - j;
             int fut_s = s + lag;
-            if (fut_s < S) {
-                float go_f = load_elem(&grad_out[batch_off + static_cast<int64_t>(fut_s) * C]) * inv_scale;
-                if (valid_s) {
+            if (fut_s < S && valid_2d) {
+                bool edge_ok = !mask_ndim3 || (mask == nullptr) || (mask[(static_cast<int64_t>(b) * S + fut_s) * K + lag] != 0);
+                if (edge_ok) {
+                    float go_f = load_elem(&grad_out[batch_off + static_cast<int64_t>(fut_s) * C]) * inv_scale;
                     dx_conv += go_f * w_reg[j];
                     dw_acc[j] += go_f * xs;
                 }
@@ -1411,6 +1454,7 @@ void launch_short_conv1d_fwd(
     int C,
     int K,
     bool is_bf16,
+    bool mask_ndim3,
     hipStream_t stream
 ) {
     if (B == 0 || S == 0 || C == 0) return;
@@ -1423,7 +1467,7 @@ void launch_short_conv1d_fwd(
         dim3 grid((C4 + BLOCK - 1) / BLOCK, (S + CONV_FWD_TILE_S - 1) / CONV_FWD_TILE_S, B);
         short_conv1d_fwd_bf16_vec4_kernel<<<grid, BLOCK, 0, stream>>>(
             reinterpret_cast<const uint64_t*>(x), w, mask,
-            reinterpret_cast<uint64_t*>(out), B, S, C4, K, inv_scale
+            reinterpret_cast<uint64_t*>(out), B, S, C4, K, inv_scale, mask_ndim3
         );
         return;
     }
@@ -1433,12 +1477,12 @@ void launch_short_conv1d_fwd(
     if (is_bf16) {
         short_conv1d_fwd_kernel<uint16_t><<<grid, BLOCK, 0, stream>>>(
             reinterpret_cast<const uint16_t*>(x), w, mask,
-            reinterpret_cast<uint16_t*>(out), B, S, C, K, inv_scale
+            reinterpret_cast<uint16_t*>(out), B, S, C, K, inv_scale, mask_ndim3
         );
     } else {
         short_conv1d_fwd_kernel<float><<<grid, BLOCK, 0, stream>>>(
             reinterpret_cast<const float*>(x), w, mask,
-            reinterpret_cast<float*>(out), B, S, C, K, inv_scale
+            reinterpret_cast<float*>(out), B, S, C, K, inv_scale, mask_ndim3
         );
     }
 }
@@ -1455,6 +1499,7 @@ void launch_short_conv1d_bwd(
     int C,
     int K,
     bool is_bf16,
+    bool mask_ndim3,
     hipStream_t stream
 ) {
     if (B == 0 || S == 0 || C == 0) return;
@@ -1470,7 +1515,7 @@ void launch_short_conv1d_bwd(
             reinterpret_cast<const uint64_t*>(grad_out),
             reinterpret_cast<const uint64_t*>(x),
             w, mask, reinterpret_cast<uint64_t*>(grad_x),
-            grad_w, B, S, C4, K, inv_scale
+            grad_w, B, S, C4, K, inv_scale, mask_ndim3
         );
         return;
     }
@@ -1482,14 +1527,280 @@ void launch_short_conv1d_bwd(
             reinterpret_cast<const uint16_t*>(grad_out),
             reinterpret_cast<const uint16_t*>(x),
             w, mask, reinterpret_cast<uint16_t*>(grad_x),
-            grad_w, B, S, C, K, inv_scale
+            grad_w, B, S, C, K, inv_scale, mask_ndim3
         );
     } else {
         short_conv1d_bwd_kernel<float><<<grid, BLOCK, 0, stream>>>(
             reinterpret_cast<const float*>(grad_out),
             reinterpret_cast<const float*>(x),
             w, mask, reinterpret_cast<float*>(grad_x),
-            grad_w, B, S, C, K, inv_scale
+            grad_w, B, S, C, K, inv_scale, mask_ndim3
+        );
+    }
+}
+
+// Section 4: Fused DynamicShortConvolution with Head-Grouped Dynamic Filter Taps
+
+constexpr int DYN_CONV_TILE_S = 4;
+
+template <typename T>
+__global__ void __launch_bounds__(64) dynamic_short_conv1d_fwd_kernel(
+    const T* __restrict__ x,          // [B, S, C]
+    const float* __restrict__ static_w,// [K, C]
+    const float* __restrict__ dyn_w,  // [B, S, H, K]
+    const uint8_t* __restrict__ mask, // [B, S] or [B, S, K] or nullptr
+    T* __restrict__ out,              // [B, S, C]
+    int B,
+    int S,
+    int C,
+    int H,
+    int G,
+    int K,
+    float inv_scale,
+    bool mask_ndim3
+) {
+    int h = blockIdx.x;
+    int s0 = blockIdx.y * DYN_CONV_TILE_S;
+    int b = blockIdx.z;
+    if (b >= B || s0 >= S || h >= H) return;
+
+    int tid = threadIdx.x;  // 0..63
+
+    // Load dynamic filter taps [DYN_CONV_TILE_S, K] for head h once in wavefront registers.
+    float dyn_reg[DYN_CONV_TILE_S][MAX_CONV_K];
+    #pragma unroll
+    for (int t = 0; t < DYN_CONV_TILE_S; ++t) {
+        int s = s0 + t;
+        for (int j = 0; j < K; ++j) {
+            dyn_reg[t][j] = (s < S) ? dyn_w[((static_cast<int64_t>(b) * S + s) * H + h) * K + j] : 0.0f;
+        }
+    }
+
+    int64_t batch_off = static_cast<int64_t>(b) * S * C + h * G;
+    for (int g = tid; g < G; g += 64) {
+        int c = h * G + g;
+        float sw[MAX_CONV_K];
+        for (int j = 0; j < K; ++j) sw[j] = static_w[j * C + c];
+
+        // Prime rolling newest-first history buffer before emitting t = 0:
+        // hist[r - 1] holds x[s0 - r] for r = 1 .. K - 1 so shifting right puts x[s0 - r] at slot r.
+        float hist[MAX_CONV_K];
+        for (int r = 1; r < K; ++r) {
+            int src_s = s0 - r;
+            bool load_ok = (src_s >= 0) && (mask == nullptr || (mask_ndim3 ? mask[(static_cast<int64_t>(b) * S + src_s) * K] != 0 : mask[b * S + src_s] != 0));
+            hist[r - 1] = load_ok ? load_elem(&x[batch_off + static_cast<int64_t>(src_s) * C + g]) : 0.0f;
+        }
+
+        for (int t = 0; t < DYN_CONV_TILE_S; ++t) {
+            int s = s0 + t;
+            if (s >= S) break;
+
+            for (int j = K - 1; j >= 1; --j) hist[j] = hist[j - 1];
+            float res = load_elem(&x[batch_off + static_cast<int64_t>(s) * C + g]);
+            bool self_ok = (mask == nullptr) || (mask_ndim3 ? mask[(static_cast<int64_t>(b) * S + s) * K] != 0 : mask[b * S + s] != 0);
+            hist[0] = self_ok ? res : 0.0f;
+
+            float acc = 0.0f;
+            const uint8_t* m3_row = (mask_ndim3 && mask != nullptr) ? (mask + (static_cast<int64_t>(b) * S + s) * K) : nullptr;
+            for (int j = 0; j < K; ++j) {
+                if (m3_row != nullptr && m3_row[j] == 0) continue;
+                acc += hist[j] * (sw[j] + dyn_reg[t][j]);
+            }
+            store_elem(&out[batch_off + static_cast<int64_t>(s) * C + g], (acc + res) * inv_scale);
+        }
+    }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(64) dynamic_short_conv1d_bwd_kernel(
+    const T* __restrict__ grad_out,   // [B, S, C]
+    const T* __restrict__ x,          // [B, S, C]
+    const float* __restrict__ static_w,// [K, C]
+    const float* __restrict__ dyn_w,  // [B, S, H, K]
+    const uint8_t* __restrict__ mask, // [B, S] or [B, S, K] or nullptr
+    T* __restrict__ grad_x,           // [B, S, C]
+    float* __restrict__ grad_static_w,// [K, C] (prezeroed)
+    float* __restrict__ grad_dyn_w,   // [B, S, H, K]
+    int B,
+    int S,
+    int C,
+    int H,
+    int G,
+    int K,
+    float inv_scale,
+    bool mask_ndim3
+) {
+    int h = blockIdx.x;
+    int s0 = blockIdx.y * DYN_CONV_TILE_S;
+    int b = blockIdx.z;
+    if (b >= B || s0 >= S || h >= H) return;
+
+    int tid = threadIdx.x;  // 0..63
+    float d_dyn_acc[DYN_CONV_TILE_S][MAX_CONV_K];
+    #pragma unroll
+    for (int t = 0; t < DYN_CONV_TILE_S; ++t) {
+        for (int j = 0; j < K; ++j) d_dyn_acc[t][j] = 0.0f;
+    }
+
+    // Load dynamic weights at positions [s0 .. s0 + DYN_CONV_TILE_S + K - 2].
+    float fut_dyn[DYN_CONV_TILE_S + MAX_CONV_K][MAX_CONV_K];
+    for (int f = 0; f < DYN_CONV_TILE_S + K - 1; ++f) {
+        int s_fut = s0 + f;
+        for (int j = 0; j < K; ++j) {
+            fut_dyn[f][j] = (s_fut < S) ? dyn_w[((static_cast<int64_t>(b) * S + s_fut) * H + h) * K + j] : 0.0f;
+        }
+    }
+
+    int64_t batch_off = static_cast<int64_t>(b) * S * C + h * G;
+    for (int g = tid; g < G; g += 64) {
+        int c = h * G + g;
+        float sw[MAX_CONV_K];
+        float dsw_acc[MAX_CONV_K];
+        for (int j = 0; j < K; ++j) {
+            sw[j] = static_w[j * C + c];
+            dsw_acc[j] = 0.0f;
+        }
+
+        // Load future grad_out window and recent history of x for d_dyn_w / d_static_w.
+        float go_arr[DYN_CONV_TILE_S + MAX_CONV_K];
+        for (int f = 0; f < DYN_CONV_TILE_S + K - 1; ++f) {
+            int s_fut = s0 + f;
+            go_arr[f] = (s_fut < S) ? (load_elem(&grad_out[batch_off + static_cast<int64_t>(s_fut) * C + g]) * inv_scale) : 0.0f;
+        }
+
+        float x_win[DYN_CONV_TILE_S + MAX_CONV_K];
+        for (int r = -(K - 1); r < DYN_CONV_TILE_S; ++r) {
+            int xs_idx = s0 + r;
+            bool x_ok = (xs_idx >= 0) && (xs_idx < S) &&
+                        (mask == nullptr || (mask_ndim3 ? mask[(static_cast<int64_t>(b) * S + xs_idx) * K] != 0 : mask[b * S + xs_idx] != 0));
+            x_win[r + (K - 1)] = x_ok ? load_elem(&x[batch_off + static_cast<int64_t>(xs_idx) * C + g]) : 0.0f;
+        }
+
+        for (int t = 0; t < DYN_CONV_TILE_S; ++t) {
+            int s = s0 + t;
+            if (s >= S) break;
+
+            bool self_ok = (mask == nullptr) || (mask_ndim3 ? mask[(static_cast<int64_t>(b) * S + s) * K] != 0 : mask[b * S + s] != 0);
+            float x_s = x_win[t + (K - 1)];
+
+            // 1) Grad wrt x[b, s, c]: residual go_arr[t] + future taps t_out = s + j (j=0..K-1)
+            float dx = go_arr[t];
+            if (self_ok) {
+                for (int j = 0; j < K; ++j) {
+                    int s_fut = s + j;
+                    if (s_fut >= S) break;
+                    bool edge_ok = !mask_ndim3 || (mask == nullptr) || (mask[(static_cast<int64_t>(b) * S + s_fut) * K + j] != 0);
+                    if (edge_ok) {
+                        dx += go_arr[t + j] * (sw[j] + fut_dyn[t + j][j]);
+                    }
+                }
+            }
+            store_elem(&grad_x[batch_off + static_cast<int64_t>(s) * C + g], dx);
+
+            // 2) Grads wrt weights used at step s (windows from s - j):
+            float go_s = go_arr[t];
+            const uint8_t* m3_s = (mask_ndim3 && mask != nullptr) ? (mask + (static_cast<int64_t>(b) * S + s) * K) : nullptr;
+            for (int j = 0; j < K; ++j) {
+                if (m3_s != nullptr && m3_s[j] == 0) continue;
+                float contrib = go_s * x_win[t + (K - 1) - j];
+                dsw_acc[j] += contrib;
+                d_dyn_acc[t][j] += contrib;
+            }
+        }
+
+        for (int j = 0; j < K; ++j) {
+            atomicAdd(&grad_static_w[j * C + c], dsw_acc[j]);
+        }
+    }
+
+    // Reduce d_dyn_acc across all 64 lanes sharing head `h` with zero atomics.
+    for (int t = 0; t < DYN_CONV_TILE_S; ++t) {
+        int s = s0 + t;
+        if (s >= S) break;
+        for (int j = 0; j < K; ++j) {
+            float v = d_dyn_acc[t][j];
+            v += __shfl_xor(v, 1, 64);
+            v += __shfl_xor(v, 2, 64);
+            v += __shfl_xor(v, 4, 64);
+            v += __shfl_xor(v, 8, 64);
+            v += __shfl_xor(v, 16, 64);
+            v += __shfl_xor(v, 32, 64);
+            if (tid == 0) {
+                grad_dyn_w[((static_cast<int64_t>(b) * S + s) * H + h) * K + j] = v;
+            }
+        }
+    }
+}
+
+void launch_dynamic_short_conv1d_fwd(
+    const void* x,
+    const float* static_w,
+    const float* dyn_w,
+    const uint8_t* mask,
+    void* out,
+    int B,
+    int S,
+    int C,
+    int H,
+    int K,
+    bool is_bf16,
+    bool mask_ndim3,
+    hipStream_t stream
+) {
+    if (B == 0 || S == 0 || C == 0 || H == 0) return;
+    int G = C / H;
+    float inv_scale = 1.0f / sqrtf(static_cast<float>(2 * K + 1));
+    dim3 grid(H, (S + DYN_CONV_TILE_S - 1) / DYN_CONV_TILE_S, B);
+    if (is_bf16) {
+        dynamic_short_conv1d_fwd_kernel<uint16_t><<<grid, 64, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(x), static_w, dyn_w, mask,
+            reinterpret_cast<uint16_t*>(out), B, S, C, H, G, K, inv_scale, mask_ndim3
+        );
+    } else {
+        dynamic_short_conv1d_fwd_kernel<float><<<grid, 64, 0, stream>>>(
+            reinterpret_cast<const float*>(x), static_w, dyn_w, mask,
+            reinterpret_cast<float*>(out), B, S, C, H, G, K, inv_scale, mask_ndim3
+        );
+    }
+}
+
+void launch_dynamic_short_conv1d_bwd(
+    const void* grad_out,
+    const void* x,
+    const float* static_w,
+    const float* dyn_w,
+    const uint8_t* mask,
+    void* grad_x,
+    float* grad_static_w,
+    float* grad_dyn_w,
+    int B,
+    int S,
+    int C,
+    int H,
+    int K,
+    bool is_bf16,
+    bool mask_ndim3,
+    hipStream_t stream
+) {
+    if (B == 0 || S == 0 || C == 0 || H == 0) return;
+    int G = C / H;
+    float inv_scale = 1.0f / sqrtf(static_cast<float>(2 * K + 1));
+    dim3 grid(H, (S + DYN_CONV_TILE_S - 1) / DYN_CONV_TILE_S, B);
+    if (is_bf16) {
+        dynamic_short_conv1d_bwd_kernel<uint16_t><<<grid, 64, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(grad_out),
+            reinterpret_cast<const uint16_t*>(x),
+            static_w, dyn_w, mask,
+            reinterpret_cast<uint16_t*>(grad_x),
+            grad_static_w, grad_dyn_w, B, S, C, H, G, K, inv_scale, mask_ndim3
+        );
+    } else {
+        dynamic_short_conv1d_bwd_kernel<float><<<grid, 64, 0, stream>>>(
+            reinterpret_cast<const float*>(grad_out),
+            reinterpret_cast<const float*>(x),
+            static_w, dyn_w, mask,
+            reinterpret_cast<float*>(grad_x),
+            grad_static_w, grad_dyn_w, B, S, C, H, G, K, inv_scale, mask_ndim3
         );
     }
 }

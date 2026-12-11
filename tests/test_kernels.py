@@ -15,11 +15,14 @@ from inkling2_rocm.checkpoint import (
 )
 from inkling2_rocm.kernels import (
     block_attn_res as hip_block_attn_res,
+    dynamic_short_conv1d as hip_dynamic_short_conv1d,
     mxfp8_ste_fake_quant as hip_mxfp8_ste,
     nvfp4_dequantize as hip_nvfp4_dequantize,
     nvfp4_ste_fake_quant as hip_nvfp4_ste,
     short_conv1d as hip_short_conv1d,
     sink_relbias_attention as hip_sink_relbias_attn,
+    softcap_ce_backward_inplace as hip_softcap_ce_bwd_inplace,
+    softcap_ce_forward as hip_softcap_ce_fwd,
     softcapped_swiglu as hip_softcapped_swiglu,
     softcapped_swiglu_fused as hip_softcapped_swiglu_fused,
 )
@@ -304,3 +307,187 @@ def test_sink_relbias_attention_fwd_bwd(cfg, use_pad_mask, rel_dtype):
             f"{name} max diff={(gh.float() - gr.float()).abs().max().item()}, "
             f"mean={(gh.float() - gr.float()).abs().mean().item()}"
         )
+
+
+@pytest.mark.parametrize("window", [None, 48])
+@pytest.mark.parametrize("rel_dtype", [torch.bfloat16, torch.float32])
+def test_sink_relbias_attention_packed_docs_fwd_bwd(window, rel_dtype):
+    """Validate packed `doc_ids` document barriers and padding isolation across all gradients."""
+    from inkling2_rocm.model import build_masks_and_distances, sink_attention_forward
+
+    torch.manual_seed(943)
+    B, H_q, H_kv, S, D, rel_ext = 2, 12, 4, 131, 128, 64
+    scaling = D**-0.5
+
+    doc_ids = torch.full((B, S), -1, device="cuda", dtype=torch.long)
+    doc_ids[0, :41] = 0
+    doc_ids[0, 41:99] = 1
+    doc_ids[0, 99:120] = 2
+    doc_ids[1, 7:64] = 0
+    doc_ids[1, 64:131] = 1
+
+    q_ref = (torch.randn(B, H_q, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    k_ref = (torch.randn(B, H_kv, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    v_ref = (torch.randn(B, H_kv, S, D, device="cuda", dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    rel_ref = (torch.randn(B, H_q, S, rel_ext, device="cuda", dtype=rel_dtype) * 0.25).requires_grad_(True)
+    sinks_ref = (torch.randn(B, H_q, S, 1, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+
+    q_hip = q_ref.detach().clone().requires_grad_(True)
+    k_hip = k_ref.detach().clone().requires_grad_(True)
+    v_hip = v_ref.detach().clone().requires_grad_(True)
+    rel_hip = rel_ref.detach().clone().requires_grad_(True)
+    sinks_hip = sinks_ref.detach().clone().requires_grad_(True)
+
+    win_arg = window if window is not None else S + 1
+    mask_map, dist_map, _ = build_masks_and_distances(S, q_ref.device, q_ref.dtype, win_arg, document_ids=doc_ids)
+    m_key = "full_attention" if window is None else "sliding_attention"
+    attn_mask = mask_map[m_key]
+    rel_dist = dist_map[m_key]
+    gather_idx = rel_dist.clamp(0, rel_ext - 1).expand(B, H_q, -1, -1)
+    pos_bias = rel_ref.gather(-1, gather_idx).masked_fill((rel_dist < 0) | (rel_dist >= rel_ext), 0.0)
+    out_ref = sink_attention_forward(
+        q_ref, k_ref, v_ref, H_q // H_kv, scaling, attention_mask=attn_mask, position_bias=pos_bias, sinks=sinks_ref
+    )
+    out_hip = hip_sink_relbias_attn(q_hip, k_hip, v_hip, rel_hip, sinks_hip, None, window, scaling, doc_ids=doc_ids)
+
+    go = torch.randn_like(out_ref)
+    out_ref.backward(go)
+    out_hip.backward(go)
+
+    assert not torch.isnan(out_hip).any()
+    assert torch.allclose(out_hip, out_ref, atol=2e-2, rtol=2e-2)
+    assert (out_hip[1, :7] == 0).all()
+    for name, gh, gr in [
+        ("dQ", q_hip.grad, q_ref.grad),
+        ("dK", k_hip.grad, k_ref.grad),
+        ("dV", v_hip.grad, v_ref.grad),
+        ("d_sinks", sinks_hip.grad, sinks_ref.grad),
+        ("d_rel_logits", rel_hip.grad, rel_ref.grad),
+    ]:
+        atol, rtol = (2e-2, 2e-2) if gr.dtype == torch.bfloat16 else (1e-2, 1e-2)
+        assert torch.allclose(gh, gr, atol=atol, rtol=rtol), f"{name} mismatch"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_short_conv1d_packed_3d_mask_fwd_bwd(dtype):
+    """Validate 3D per-tap `[B, S, K]` packed document isolation in `short_conv1d`."""
+    torch.manual_seed(944)
+    B, S, C, K = 2, 77, 132, 4
+    doc_ids = torch.cat([torch.zeros(B, 31, device="cuda", dtype=torch.long), torch.ones(B, S - 31, device="cuda", dtype=torch.long)], dim=1)
+    doc_ids[0, -5:] = -1
+    tap_masks = [doc_ids >= 0] + [
+        (doc_ids >= 0) & (F.pad(doc_ids[:, :-lag], (lag, 0), value=-1) == doc_ids) for lag in range(1, K)
+    ]
+    mask3d = torch.stack(tap_masks, dim=-1)
+
+    x_ref = (torch.randn(B, S, C, device="cuda", dtype=dtype) * 0.5).requires_grad_(True)
+    w_ref = (torch.randn(C, K, device="cuda", dtype=torch.float32) * 0.3).requires_grad_(True)
+    x_hip = x_ref.detach().clone().requires_grad_(True)
+    w_hip = w_ref.detach().clone().requires_grad_(True)
+
+    windows = F.pad(x_ref.float(), (0, 0, K - 1, 0)).unfold(1, K, 1)
+    windows = windows * mask3d.flip(-1)[:, :, None, :].float()
+    out_ref = (((windows * w_ref.view(1, 1, C, K)).sum(-1) + x_ref.float()) / ((K + 1) ** 0.5)).to(dtype)
+    out_hip = hip_short_conv1d(x_hip, w_hip, mask3d)
+
+    go = torch.randn_like(out_ref)
+    out_ref.backward(go)
+    out_hip.backward(go)
+
+    atol, rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-5, 1e-5)
+    assert torch.allclose(out_hip, out_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(x_hip.grad, x_ref.grad, atol=atol, rtol=rtol)
+    assert torch.allclose(w_hip.grad, w_ref.grad, atol=2e-2 if dtype == torch.bfloat16 else 1e-5, rtol=2e-2)
+
+
+@pytest.mark.parametrize("mask_kind", ["none", "2d", "3d"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_dynamic_short_conv1d_fwd_bwd(mask_kind, dtype):
+    """Validate `dynamic_short_conv1d` forward + (dx, d_static_w, d_dyn_w) parity against PyTorch."""
+    torch.manual_seed(945)
+    B, S, C, H, K = 2, 73, 256, 4, 4
+    doc_ids = torch.cat([torch.zeros(B, 29, device="cuda", dtype=torch.long), torch.ones(B, S - 29, device="cuda", dtype=torch.long)], dim=1)
+    doc_ids[1, :4] = -1
+    if mask_kind == "none":
+        mask = None
+    elif mask_kind == "2d":
+        mask = doc_ids >= 0
+    else:
+        mask = torch.stack(
+            [doc_ids >= 0] + [(doc_ids >= 0) & (F.pad(doc_ids[:, :-lag], (lag, 0), value=-1) == doc_ids) for lag in range(1, K)],
+            dim=-1,
+        )
+
+    x_ref = (torch.randn(B, S, C, device="cuda", dtype=dtype) * 0.4).requires_grad_(True)
+    sw_ref = (torch.randn(K, C, device="cuda", dtype=torch.float32) * 0.3).requires_grad_(True)
+    dw_ref = (torch.randn(B, S, H, K, device="cuda", dtype=torch.float32) * 0.3).requires_grad_(True)
+    x_hip = x_ref.detach().clone().requires_grad_(True)
+    sw_hip = sw_ref.detach().clone().requires_grad_(True)
+    dw_hip = dw_ref.detach().clone().requires_grad_(True)
+
+    xf = x_ref.float()
+    pad_mask = mask[..., 0] if (mask is not None and mask.ndim == 3) else mask
+    xm = (xf * pad_mask[:, :, None].float()) if pad_mask is not None else xf
+    wt = sw_ref.T.view(H, C // H, K) + dw_ref.unsqueeze(-2)
+    wins = F.pad(xm.transpose(1, 2), (K - 1, 0)).unfold(-1, K, 1).flip(-1).transpose(1, 2).reshape(*wt.shape)
+    if mask is not None and mask.ndim == 3:
+        wins = wins * mask[:, :, None, None, :].float()
+    out_ref = (((wins * wt).sum(-1).reshape(B, S, C) + xf) / ((2 * K + 1) ** 0.5)).to(dtype)
+    out_hip = hip_dynamic_short_conv1d(x_hip, sw_hip, dw_hip, mask)
+
+    go = torch.randn_like(out_ref)
+    out_ref.backward(go)
+    out_hip.backward(go)
+
+    atol, rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-5, 1e-5)
+    assert torch.allclose(out_hip, out_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(x_hip.grad, x_ref.grad, atol=atol, rtol=rtol)
+    g_atol, g_rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (2e-5, 2e-5)
+    assert torch.allclose(sw_hip.grad, sw_ref.grad, atol=g_atol, rtol=g_rtol)
+    assert torch.allclose(dw_hip.grad, dw_ref.grad, atol=g_atol, rtol=g_rtol)
+
+
+@pytest.mark.parametrize("softcap", [30.0, 0.0])
+@pytest.mark.parametrize("vocab_size", [37, 2043, 50257])
+def test_softcap_ce_fwd_bwd_unaligned_and_linear(softcap, vocab_size):
+    """Validate fused BF16 `softcap_ce` kernels (arbitrary vocab alignment + ignore_index + loss.py)."""
+    from inkling2_rocm.loss import softcapped_linear_cross_entropy
+
+    torch.manual_seed(946)
+    M, D = 19, 128
+    logits = (torch.randn(M, vocab_size, device="cuda", dtype=torch.bfloat16) * 1.5).requires_grad_(False)
+    targets = torch.randint(0, vocab_size, (M,), device="cuda", dtype=torch.long)
+    targets[0] = -100
+    targets[5] = -100
+    active_n = int((targets >= 0).sum().item())
+
+    ref_l = logits.float().detach().requires_grad_(True)
+    sc_ref = softcap * torch.tanh(ref_l / softcap) if softcap > 0.0 else ref_l
+    lse_ref = torch.logsumexp(sc_ref, dim=-1)
+    valid = targets >= 0
+    loss_ref = F.cross_entropy(sc_ref[valid], targets[valid], reduction="sum") / float(active_n)
+    loss_ref.backward()
+
+    nll_hip, lse_hip = hip_softcap_ce_fwd(logits, targets, softcap)
+    loss_hip = nll_hip.sum() / float(active_n)
+    gbuf = logits.clone()
+    hip_softcap_ce_bwd_inplace(gbuf, targets, lse_hip, softcap, 1.0 / float(active_n))
+
+    assert torch.allclose(lse_hip, lse_ref, atol=1e-4, rtol=1e-4)
+    assert abs(loss_hip.item() - loss_ref.item()) < 1e-4
+    assert torch.allclose(gbuf.float(), ref_l.grad, atol=2e-3, rtol=2e-2)
+
+    x = torch.randn(2, 64, D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(vocab_size, D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    lbl = torch.randint(0, vocab_size, (2, 64), device="cuda", dtype=torch.long)
+    lbl[:, 10:15] = -100
+    xr, wr = x.detach().clone().requires_grad_(True), w.detach().clone().requires_grad_(True)
+
+    l_ref = softcapped_linear_cross_entropy(xr, wr, lbl, softcap=softcap, chunk_size=32, use_hip=False)
+    l_ref.backward()
+    l_hip = softcapped_linear_cross_entropy(x, w, lbl, softcap=softcap, chunk_size=32, use_hip=True)
+    l_hip.backward()
+
+    assert abs(l_hip.item() - l_ref.item()) < 1e-3
+    assert F.cosine_similarity(x.grad.float().flatten(), xr.grad.float().flatten(), dim=0).item() > 0.9999
+    assert F.cosine_similarity(w.grad.float().flatten(), wr.grad.float().flatten(), dim=0).item() > 0.9999

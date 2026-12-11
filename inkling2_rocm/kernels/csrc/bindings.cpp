@@ -33,10 +33,25 @@ void launch_block_attn_res_bwd(
 
 void launch_short_conv1d_fwd(
     const void* x, const float* w, const uint8_t* mask, void* out,
-    int B, int S, int C, int K, bool is_bf16, hipStream_t stream);
+    int B, int S, int C, int K, bool is_bf16, bool mask_ndim3, hipStream_t stream);
 void launch_short_conv1d_bwd(
     const void* grad_out, const void* x, const float* w, const uint8_t* mask,
-    void* grad_x, float* grad_w, int B, int S, int C, int K, bool is_bf16, hipStream_t stream);
+    void* grad_x, float* grad_w, int B, int S, int C, int K, bool is_bf16, bool mask_ndim3, hipStream_t stream);
+
+void launch_dynamic_short_conv1d_fwd(
+    const void* x, const float* static_w, const float* dyn_w, const uint8_t* mask, void* out,
+    int B, int S, int C, int H, int K, bool is_bf16, bool mask_ndim3, hipStream_t stream);
+void launch_dynamic_short_conv1d_bwd(
+    const void* grad_out, const void* x, const float* static_w, const float* dyn_w, const uint8_t* mask,
+    void* grad_x, float* grad_static_w, float* grad_dyn_w,
+    int B, int S, int C, int H, int K, bool is_bf16, bool mask_ndim3, hipStream_t stream);
+
+void launch_softcap_ce_fwd_bf16(
+    const uint16_t* raw_logits, const int64_t* targets, float* nll_out, float* lse_out,
+    int64_t M, int64_t V, float softcap, hipStream_t stream);
+void launch_softcap_ce_bwd_inplace_bf16(
+    uint16_t* buf_logits, const int64_t* targets, const float* lse_in,
+    int64_t M, int64_t V, float softcap, float grad_scale, hipStream_t stream);
 
 void launch_nvfp4_dequant(
     const uint8_t* wu8, const uint8_t* scale_fp8_u8, const float* amax_f, const float* denom_f,
@@ -49,14 +64,14 @@ void launch_mxfp8_ste_fake_quant(
 
 void launch_sink_relbias_attn_fwd(
     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
-    const void* rel_logits, const void* sinks, const uint8_t* k_mask,
+    const void* rel_logits, const void* sinks, const uint8_t* k_mask, const int32_t* doc_ids,
     uint16_t* O, float* LSE,
     int B, int H_q, int H_kv, int S, int D, int R, int window, float attn_scale,
     bool rel_bf16, bool sink_bf16, hipStream_t stream);
 void launch_sink_relbias_attn_bwd(
     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
     const uint16_t* O, const uint16_t* dO,
-    const void* rel_logits, const void* sinks, const float* LSE, const uint8_t* k_mask,
+    const void* rel_logits, const void* sinks, const float* LSE, const uint8_t* k_mask, const int32_t* doc_ids,
     uint16_t* dQ, uint16_t* dK, uint16_t* dV,
     void* d_rel_logits, void* d_sinks, float* D_buf,
     int B, int H_q, int H_kv, int S, int D, int R, int window, float attn_scale,
@@ -226,21 +241,23 @@ torch::Tensor short_conv1d_fwd(
     TORCH_CHECK(K <= 8, "Causal convolution kernel size must be <= 8");
 
     const uint8_t* mptr = nullptr;
+    bool mask_ndim3 = false;
     torch::Tensor mc;
     if (conv_mask.has_value() && conv_mask.value().defined()) {
         mc = conv_mask.value().contiguous().to(torch::kUInt8);
         mptr = mc.data_ptr<uint8_t>();
+        mask_ndim3 = (mc.dim() == 3);
     }
 
     auto stream = at::hip::getCurrentHIPStream().stream();
     if (xc.scalar_type() == torch::kBFloat16) {
         auto out = torch::empty_like(xc);
-        launch_short_conv1d_fwd(xc.data_ptr(), wc.data_ptr<float>(), mptr, out.data_ptr(), B, S, C, K, true, stream);
+        launch_short_conv1d_fwd(xc.data_ptr(), wc.data_ptr<float>(), mptr, out.data_ptr(), B, S, C, K, true, mask_ndim3, stream);
         return out;
     }
     auto xf = (xc.scalar_type() == torch::kFloat32) ? xc : xc.to(torch::kFloat32);
     auto outf = torch::empty_like(xf);
-    launch_short_conv1d_fwd(xf.data_ptr(), wc.data_ptr<float>(), mptr, outf.data_ptr(), B, S, C, K, false, stream);
+    launch_short_conv1d_fwd(xf.data_ptr(), wc.data_ptr<float>(), mptr, outf.data_ptr(), B, S, C, K, false, mask_ndim3, stream);
     return (x.scalar_type() == torch::kFloat32) ? outf : outf.to(x.scalar_type());
 }
 
@@ -256,10 +273,12 @@ std::vector<torch::Tensor> short_conv1d_bwd(
     int K = static_cast<int>(wc.size(-1));
 
     const uint8_t* mptr = nullptr;
+    bool mask_ndim3 = false;
     torch::Tensor mc;
     if (conv_mask.has_value() && conv_mask.value().defined()) {
         mc = conv_mask.value().contiguous().to(torch::kUInt8);
         mptr = mc.data_ptr<uint8_t>();
+        mask_ndim3 = (mc.dim() == 3);
     }
 
     auto grad_w = torch::zeros({C, K}, wc.options());
@@ -269,7 +288,7 @@ std::vector<torch::Tensor> short_conv1d_bwd(
         auto go_bf = (goc.scalar_type() == torch::kBFloat16) ? goc : goc.to(torch::kBFloat16);
         launch_short_conv1d_bwd(
             go_bf.data_ptr(), xc.data_ptr(), wc.data_ptr<float>(), mptr,
-            grad_x.data_ptr(), grad_w.data_ptr<float>(), B, S, C, K, true, stream);
+            grad_x.data_ptr(), grad_w.data_ptr<float>(), B, S, C, K, true, mask_ndim3, stream);
         return {grad_x, grad_w.view(weight.sizes()).to(weight.scalar_type())};
     }
     auto gof = (goc.scalar_type() == torch::kFloat32) ? goc : goc.to(torch::kFloat32);
@@ -277,11 +296,152 @@ std::vector<torch::Tensor> short_conv1d_bwd(
     auto gxf = torch::empty_like(xf);
     launch_short_conv1d_bwd(
         gof.data_ptr(), xf.data_ptr(), wc.data_ptr<float>(), mptr,
-        gxf.data_ptr(), grad_w.data_ptr<float>(), B, S, C, K, false, stream);
+        gxf.data_ptr(), grad_w.data_ptr<float>(), B, S, C, K, false, mask_ndim3, stream);
     return {
         (x.scalar_type() == torch::kFloat32) ? gxf : gxf.to(x.scalar_type()),
         grad_w.view(weight.sizes()).to(weight.scalar_type()),
     };
+}
+
+// Dynamic ShortConv1D host wrappers
+
+torch::Tensor dynamic_short_conv1d_fwd(
+    torch::Tensor x,
+    torch::Tensor static_w,
+    torch::Tensor dyn_w,
+    c10::optional<torch::Tensor> conv_mask
+) {
+    TORCH_CHECK(x.is_cuda() && static_w.is_cuda() && dyn_w.is_cuda());
+    auto xc = x.contiguous();
+    auto swc = static_w.contiguous().to(torch::kFloat32);
+    auto dwc = dyn_w.contiguous().to(torch::kFloat32);
+
+    int B = static_cast<int>(xc.size(0));
+    int S = static_cast<int>(xc.size(1));
+    int C = static_cast<int>(xc.size(2));
+    int H = static_cast<int>(dwc.size(2));
+    int K = static_cast<int>(dwc.size(3));
+    TORCH_CHECK(K <= 8 && C % H == 0, "Invalid dynamic_short_conv1d shape");
+
+    const uint8_t* mptr = nullptr;
+    bool mask_ndim3 = false;
+    torch::Tensor mc;
+    if (conv_mask.has_value() && conv_mask.value().defined()) {
+        mc = conv_mask.value().contiguous().to(torch::kUInt8);
+        mptr = mc.data_ptr<uint8_t>();
+        mask_ndim3 = (mc.dim() == 3);
+    }
+
+    auto stream = at::hip::getCurrentHIPStream().stream();
+    if (xc.scalar_type() == torch::kBFloat16) {
+        auto out = torch::empty_like(xc);
+        launch_dynamic_short_conv1d_fwd(
+            xc.data_ptr(), swc.data_ptr<float>(), dwc.data_ptr<float>(), mptr,
+            out.data_ptr(), B, S, C, H, K, true, mask_ndim3, stream);
+        return out;
+    }
+    auto xf = (xc.scalar_type() == torch::kFloat32) ? xc : xc.to(torch::kFloat32);
+    auto outf = torch::empty_like(xf);
+    launch_dynamic_short_conv1d_fwd(
+        xf.data_ptr(), swc.data_ptr<float>(), dwc.data_ptr<float>(), mptr,
+        outf.data_ptr(), B, S, C, H, K, false, mask_ndim3, stream);
+    return (x.scalar_type() == torch::kFloat32) ? outf : outf.to(x.scalar_type());
+}
+
+std::vector<torch::Tensor> dynamic_short_conv1d_bwd(
+    torch::Tensor grad_out,
+    torch::Tensor x,
+    torch::Tensor static_w,
+    torch::Tensor dyn_w,
+    c10::optional<torch::Tensor> conv_mask
+) {
+    auto goc = grad_out.contiguous();
+    auto xc = x.contiguous();
+    auto swc = static_w.contiguous().to(torch::kFloat32);
+    auto dwc = dyn_w.contiguous().to(torch::kFloat32);
+
+    int B = static_cast<int>(xc.size(0));
+    int S = static_cast<int>(xc.size(1));
+    int C = static_cast<int>(xc.size(2));
+    int H = static_cast<int>(dwc.size(2));
+    int K = static_cast<int>(dwc.size(3));
+
+    const uint8_t* mptr = nullptr;
+    bool mask_ndim3 = false;
+    torch::Tensor mc;
+    if (conv_mask.has_value() && conv_mask.value().defined()) {
+        mc = conv_mask.value().contiguous().to(torch::kUInt8);
+        mptr = mc.data_ptr<uint8_t>();
+        mask_ndim3 = (mc.dim() == 3);
+    }
+
+    auto g_sw = torch::zeros({K, C}, swc.options());
+    auto g_dw = torch::empty({B, S, H, K}, dwc.options());
+    auto stream = at::hip::getCurrentHIPStream().stream();
+
+    if (xc.scalar_type() == torch::kBFloat16) {
+        auto gx = torch::empty_like(xc);
+        auto go_bf = (goc.scalar_type() == torch::kBFloat16) ? goc : goc.to(torch::kBFloat16);
+        launch_dynamic_short_conv1d_bwd(
+            go_bf.data_ptr(), xc.data_ptr(), swc.data_ptr<float>(), dwc.data_ptr<float>(), mptr,
+            gx.data_ptr(), g_sw.data_ptr<float>(), g_dw.data_ptr<float>(),
+            B, S, C, H, K, true, mask_ndim3, stream);
+        return {gx, g_sw.to(static_w.scalar_type()), g_dw.to(dyn_w.scalar_type())};
+    }
+    auto gof = (goc.scalar_type() == torch::kFloat32) ? goc : goc.to(torch::kFloat32);
+    auto xf = (xc.scalar_type() == torch::kFloat32) ? xc : xc.to(torch::kFloat32);
+    auto gxf = torch::empty_like(xf);
+    launch_dynamic_short_conv1d_bwd(
+        gof.data_ptr(), xf.data_ptr(), swc.data_ptr<float>(), dwc.data_ptr<float>(), mptr,
+        gxf.data_ptr(), g_sw.data_ptr<float>(), g_dw.data_ptr<float>(),
+        B, S, C, H, K, false, mask_ndim3, stream);
+    return {
+        (x.scalar_type() == torch::kFloat32) ? gxf : gxf.to(x.scalar_type()),
+        g_sw.to(static_w.scalar_type()),
+        g_dw.to(dyn_w.scalar_type()),
+    };
+}
+
+// Fused Softcap Cross-Entropy host wrappers
+
+std::vector<torch::Tensor> softcap_ce_fwd(
+    torch::Tensor raw_logits, torch::Tensor targets, double softcap
+) {
+    TORCH_CHECK(raw_logits.is_cuda() && targets.is_cuda(), "Tensors must reside on GPU");
+    auto lc = raw_logits.contiguous().to(torch::kBFloat16);
+    auto tc = targets.contiguous().to(torch::kInt64);
+    int64_t M = lc.size(0);
+    int64_t V = lc.size(1);
+
+    auto nll = torch::empty({M}, lc.options().dtype(torch::kFloat32));
+    auto lse = torch::empty({M}, lc.options().dtype(torch::kFloat32));
+    auto stream = at::hip::getCurrentHIPStream().stream();
+    launch_softcap_ce_fwd_bf16(
+        reinterpret_cast<const uint16_t*>(lc.data_ptr()),
+        tc.data_ptr<int64_t>(),
+        nll.data_ptr<float>(),
+        lse.data_ptr<float>(),
+        M, V, static_cast<float>(softcap), stream);
+    return {nll, lse};
+}
+
+torch::Tensor softcap_ce_bwd_inplace(
+    torch::Tensor buf_logits, torch::Tensor targets, torch::Tensor lse, double softcap, double grad_scale
+) {
+    TORCH_CHECK(buf_logits.is_cuda() && buf_logits.is_contiguous() && buf_logits.scalar_type() == torch::kBFloat16,
+                "buf_logits must be contiguous BF16 GPU tensor");
+    auto tc = targets.contiguous().to(torch::kInt64);
+    auto lsec = lse.contiguous().to(torch::kFloat32);
+    int64_t M = buf_logits.size(0);
+    int64_t V = buf_logits.size(1);
+
+    auto stream = at::hip::getCurrentHIPStream().stream();
+    launch_softcap_ce_bwd_inplace_bf16(
+        reinterpret_cast<uint16_t*>(buf_logits.data_ptr()),
+        tc.data_ptr<int64_t>(),
+        lsec.data_ptr<float>(),
+        M, V, static_cast<float>(softcap), static_cast<float>(grad_scale), stream);
+    return buf_logits;
 }
 
 // Low bit quantization host wrappers
@@ -355,7 +515,8 @@ std::vector<torch::Tensor> sink_relbias_attn_fwd(
     torch::Tensor sinks,
     c10::optional<torch::Tensor> k_mask,
     int64_t sliding_window,
-    double attn_scale
+    double attn_scale,
+    c10::optional<torch::Tensor> doc_ids = c10::nullopt
 ) {
     TORCH_CHECK(Q.is_cuda() && K.is_cuda() && V.is_cuda() && sinks.is_cuda());
     auto Qc = Q.contiguous().to(torch::kBFloat16);
@@ -393,6 +554,13 @@ std::vector<torch::Tensor> sink_relbias_attn_fwd(
         km_ptr = km_c.data_ptr<uint8_t>();
     }
 
+    const int32_t* doc_ptr = nullptr;
+    torch::Tensor doc_c;
+    if (doc_ids.has_value() && doc_ids.value().defined()) {
+        doc_c = doc_ids.value().contiguous().to(torch::kInt32);
+        doc_ptr = doc_c.data_ptr<int32_t>();
+    }
+
     // Kernel writes output directly in [B, S, H_q, D] layout ready for GatedOutputProjection.
     auto O = torch::empty({B, S, H_q, D}, Qc.options());
     auto LSE = torch::empty({B, H_q, S}, Qc.options().dtype(torch::kFloat32));
@@ -402,7 +570,7 @@ std::vector<torch::Tensor> sink_relbias_attn_fwd(
         reinterpret_cast<const uint16_t*>(Qc.data_ptr()),
         reinterpret_cast<const uint16_t*>(Kc.data_ptr()),
         reinterpret_cast<const uint16_t*>(Vc.data_ptr()),
-        rel_ptr, sc.data_ptr(), km_ptr,
+        rel_ptr, sc.data_ptr(), km_ptr, doc_ptr,
         reinterpret_cast<uint16_t*>(O.data_ptr()), LSE.data_ptr<float>(),
         B, H_q, H_kv, S, D, R, static_cast<int>(sliding_window), static_cast<float>(attn_scale),
         rel_bf16, sink_bf16, stream);
@@ -420,7 +588,8 @@ std::vector<torch::Tensor> sink_relbias_attn_bwd(
     torch::Tensor sinks,
     c10::optional<torch::Tensor> k_mask,
     int64_t sliding_window,
-    double attn_scale
+    double attn_scale,
+    c10::optional<torch::Tensor> doc_ids = c10::nullopt
 ) {
     auto dOc = dO.contiguous().to(torch::kBFloat16);
     auto Qc = Q.contiguous().to(torch::kBFloat16);
@@ -466,6 +635,13 @@ std::vector<torch::Tensor> sink_relbias_attn_bwd(
         km_ptr = km_c.data_ptr<uint8_t>();
     }
 
+    const int32_t* doc_ptr = nullptr;
+    torch::Tensor doc_c;
+    if (doc_ids.has_value() && doc_ids.value().defined()) {
+        doc_c = doc_ids.value().contiguous().to(torch::kInt32);
+        doc_ptr = doc_c.data_ptr<int32_t>();
+    }
+
     auto dQ = torch::empty_like(Qc);
     auto dK = torch::empty_like(Kc);
     auto dV = torch::empty_like(Vc);
@@ -479,7 +655,7 @@ std::vector<torch::Tensor> sink_relbias_attn_bwd(
         reinterpret_cast<const uint16_t*>(Vc.data_ptr()),
         reinterpret_cast<const uint16_t*>(Oc.data_ptr()),
         reinterpret_cast<const uint16_t*>(dOc.data_ptr()),
-        rel_ptr, sc.data_ptr(), LSEc.data_ptr<float>(), km_ptr,
+        rel_ptr, sc.data_ptr(), LSEc.data_ptr<float>(), km_ptr, doc_ptr,
         reinterpret_cast<uint16_t*>(dQ.data_ptr()),
         reinterpret_cast<uint16_t*>(dK.data_ptr()),
         reinterpret_cast<uint16_t*>(dV.data_ptr()),
@@ -507,9 +683,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("block_attn_res_bwd", &inkling_hip::block_attn_res_bwd, "Fused BlockAttnRes backward (gfx942)");
     m.def("short_conv1d_fwd", &inkling_hip::short_conv1d_fwd, "Fused causal ShortConv1D forward (gfx942)");
     m.def("short_conv1d_bwd", &inkling_hip::short_conv1d_bwd, "Fused causal ShortConv1D backward (gfx942)");
+    m.def("dynamic_short_conv1d_fwd", &inkling_hip::dynamic_short_conv1d_fwd, "Fused head-grouped DynamicShortConv1D forward (gfx942)");
+    m.def("dynamic_short_conv1d_bwd", &inkling_hip::dynamic_short_conv1d_bwd, "Fused head-grouped DynamicShortConv1D backward (gfx942)");
+    m.def("softcap_ce_fwd", &inkling_hip::softcap_ce_fwd, "Fused BF16 Softcap + Online Softmax Cross-Entropy forward (gfx942)");
+    m.def("softcap_ce_bwd_inplace", &inkling_hip::softcap_ce_bwd_inplace, "Fused BF16 Softcap + Cross-Entropy in-place backward (gfx942)");
     m.def("nvfp4_dequant", &inkling_hip::nvfp4_dequant, "Vectorized NVFP4 dequantize (gfx942)");
     m.def("nvfp4_ste_fake_quant", &inkling_hip::nvfp4_ste_fake_quant, "Fused NVFP4 STE fake quantize (gfx942)");
     m.def("mxfp8_ste_fake_quant", &inkling_hip::mxfp8_ste_fake_quant, "Fused MXFP8 STE fake quantize (gfx942)");
-    m.def("sink_relbias_attn_fwd", &inkling_hip::sink_relbias_attn_fwd, "CDNA3 MFMA fused Sink and RelBias FlashAttention forward (gfx942)");
-    m.def("sink_relbias_attn_bwd", &inkling_hip::sink_relbias_attn_bwd, "CDNA3 MFMA fused Sink and RelBias FlashAttention backward (gfx942)");
+    m.def(
+        "sink_relbias_attn_fwd",
+        &inkling_hip::sink_relbias_attn_fwd,
+        "CDNA3 MFMA fused Sink and RelBias FlashAttention forward (gfx942)",
+        py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("rel_logits"), py::arg("sinks"),
+        py::arg("k_mask"), py::arg("sliding_window"), py::arg("attn_scale"),
+        py::arg("doc_ids") = py::none()
+    );
+    m.def(
+        "sink_relbias_attn_bwd",
+        &inkling_hip::sink_relbias_attn_bwd,
+        "CDNA3 MFMA fused Sink and RelBias FlashAttention backward (gfx942)",
+        py::arg("dO"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("O"), py::arg("LSE"),
+        py::arg("rel_logits"), py::arg("sinks"), py::arg("k_mask"),
+        py::arg("sliding_window"), py::arg("attn_scale"),
+        py::arg("doc_ids") = py::none()
+    );
 }

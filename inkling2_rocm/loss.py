@@ -6,6 +6,14 @@ import torch
 import torch.nn.functional as F
 
 
+def _get_softcap_ce_ops():
+    from .model import _HIP_OPS
+
+    if _HIP_OPS is not None and hasattr(_HIP_OPS, "softcap_ce_forward") and hasattr(_HIP_OPS, "softcap_ce_backward_inplace"):
+        return _HIP_OPS
+    return None
+
+
 class SoftcappedLinearCrossEntropyFunction(torch.autograd.Function):
     """Chunked linear + softcap (`s * tanh(z / s)`) + cross-entropy without full `[N, V]` allocation."""
 
@@ -17,6 +25,7 @@ class SoftcappedLinearCrossEntropyFunction(torch.autograd.Function):
         t_active: torch.Tensor,  # [M] valid target indices in [0, V)
         softcap: float,
         chunk_size: int,
+        use_hip: bool = True,
     ) -> torch.Tensor:
         ctx.softcap = float(softcap)
         ctx.chunk_size = int(chunk_size)
@@ -25,30 +34,50 @@ class SoftcappedLinearCrossEntropyFunction(torch.autograd.Function):
 
         num_tokens = x_active.shape[0]
         if num_tokens == 0:
+            ctx.use_hip_ce = False
             ctx.save_for_backward(x_active, weight, t_active)
             return torch.zeros((), device=x_active.device, dtype=torch.float32)
 
-        total_nll = torch.zeros((), device=x_active.device, dtype=torch.float32)
-        with torch.no_grad():
-            w_compute = weight
-            for start in range(0, num_tokens, chunk_size):
-                end = min(start + chunk_size, num_tokens)
-                xc = x_active[start:end]
-                if xc.dtype != w_compute.dtype:
-                    xc = xc.to(w_compute.dtype)
-                raw = F.linear(xc, w_compute).float()
-                if softcap > 0.0:
-                    logits = softcap * torch.tanh(raw / softcap)
-                else:
-                    logits = raw
-                total_nll = total_nll + F.cross_entropy(logits, t_active[start:end], reduction="sum")
+        hip_ops = _get_softcap_ce_ops() if (use_hip and weight.dtype == torch.bfloat16 and x_active.is_cuda and weight.is_cuda) else None
+        ctx.use_hip_ce = hip_ops is not None
 
-        ctx.save_for_backward(x_active, weight, t_active)
+        total_nll = torch.zeros((), device=x_active.device, dtype=torch.float32)
+        if ctx.use_hip_ce:
+            lse_all = torch.empty((num_tokens,), device=x_active.device, dtype=torch.float32)
+            with torch.no_grad():
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    xc = x_active[start:end]
+                    if xc.dtype != weight.dtype:
+                        xc = xc.to(weight.dtype)
+                    raw_bf16 = F.linear(xc, weight)
+                    nll_c, lse_c = hip_ops.softcap_ce_forward(raw_bf16, t_active[start:end], ctx.softcap)
+                    total_nll = total_nll + nll_c.sum()
+                    lse_all[start:end] = lse_c
+            ctx.save_for_backward(x_active, weight, t_active, lse_all)
+        else:
+            with torch.no_grad():
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    xc = x_active[start:end]
+                    if xc.dtype != weight.dtype:
+                        xc = xc.to(weight.dtype)
+                    raw = F.linear(xc, weight).float()
+                    logits = softcap * torch.tanh(raw / softcap) if softcap > 0.0 else raw
+                    total_nll = total_nll + F.cross_entropy(logits, t_active[start:end], reduction="sum", ignore_index=-100)
+            ctx.save_for_backward(x_active, weight, t_active)
         return total_nll / float(num_tokens)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
-        x_active, weight, t_active = ctx.saved_tensors
+        if ctx.use_hip_ce:
+            x_active, weight, t_active, lse_all = ctx.saved_tensors
+            hip_ops = _get_softcap_ce_ops()
+        else:
+            x_active, weight, t_active = ctx.saved_tensors
+            lse_all = None
+            hip_ops = None
+
         softcap: float = ctx.softcap
         chunk_size: int = ctx.chunk_size
         need_dx = ctx.needs_input_grad[0]
@@ -59,42 +88,64 @@ class SoftcappedLinearCrossEntropyFunction(torch.autograd.Function):
         grad_w_fp32 = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if need_dw else None
 
         if num_tokens == 0:
-            grad_w = grad_w_fp32.to(weight.dtype) if grad_w_fp32 is not None else None
-            return grad_x, grad_w, None, None, None
+            grad_w = grad_w_fp32.to(ctx.w_dtype) if grad_w_fp32 is not None else None
+            return grad_x, grad_w, None, None, None, None
 
-        scale = (grad_output.float() / float(num_tokens)).reshape(1, 1)
+        if hip_ops is not None and lse_all is not None:
+            scalar_scale = float(grad_output.float().item()) / float(num_tokens)
+            with torch.no_grad():
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    xc = x_active[start:end]
+                    xc_gemm = xc if xc.dtype == weight.dtype else xc.to(weight.dtype)
+                    grad_buf_bf16 = F.linear(xc_gemm, weight)
+                    hip_ops.softcap_ce_backward_inplace(
+                        grad_buf_bf16,
+                        t_active[start:end],
+                        lse_all[start:end],
+                        softcap,
+                        scalar_scale,
+                    )
+                    if need_dx:
+                        grad_x[start:end] = torch.matmul(grad_buf_bf16, weight).to(ctx.x_dtype)
+                    if need_dw:
+                        grad_w_fp32.add_(torch.matmul(grad_buf_bf16.T, xc_gemm))
+        else:
+            scale = (grad_output.float() / float(num_tokens)).reshape(1, 1)
+            with torch.no_grad():
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    c_len = end - start
+                    xc = x_active[start:end]
+                    xc_gemm = xc if xc.dtype == weight.dtype else xc.to(weight.dtype)
+                    raw = F.linear(xc_gemm, weight).float()
+                    if softcap > 0.0:
+                        th = torch.tanh(raw * (1.0 / softcap))
+                        logits = softcap * th
+                    else:
+                        th = None
+                        logits = raw
 
-        with torch.no_grad():
-            for start in range(0, num_tokens, chunk_size):
-                end = min(start + chunk_size, num_tokens)
-                c_len = end - start
-                xc = x_active[start:end]
-                xc_gemm = xc if xc.dtype == weight.dtype else xc.to(weight.dtype)
-                raw = F.linear(xc_gemm, weight).float()
-                if softcap > 0.0:
-                    inv_cap = 1.0 / softcap
-                    th = torch.tanh(raw * inv_cap)
-                    logits = softcap * th
-                else:
-                    th = None
-                    logits = raw
+                    probs = F.softmax(logits, dim=-1)
+                    tc = t_active[start:end]
+                    valid = tc >= 0
+                    if valid.any():
+                        rows = torch.arange(c_len, device=logits.device)[valid]
+                        probs[rows, tc[valid]] -= 1.0
+                    if (~valid).any():
+                        probs[~valid] = 0.0
+                    probs.mul_(scale)
+                    if th is not None:
+                        probs.mul_(1.0 - th * th)
 
-                probs = F.softmax(logits, dim=-1)
-                row_idx = torch.arange(c_len, device=logits.device)
-                probs[row_idx, t_active[start:end]] -= 1.0
-                probs.mul_(scale)
-                if th is not None:
-                    probs.mul_(1.0 - th * th)
-
-                if need_dx:
-                    dx_c = torch.matmul(probs.to(weight.dtype), weight)
-                    grad_x[start:end] = dx_c.to(ctx.x_dtype)
-                if need_dw:
-                    # Accumulate weight gradients in FP32 across chunks before casting back.
-                    grad_w_fp32.addmm_(probs.T, xc.float())
+                    if need_dx:
+                        dx_c = torch.matmul(probs.to(weight.dtype), weight)
+                        grad_x[start:end] = dx_c.to(ctx.x_dtype)
+                    if need_dw:
+                        grad_w_fp32.addmm_(probs.T, xc.float())
 
         grad_w = grad_w_fp32.to(ctx.w_dtype) if grad_w_fp32 is not None else None
-        return grad_x, grad_w, None, None, None
+        return grad_x, grad_w, None, None, None, None
 
 
 def softcapped_linear_cross_entropy(
@@ -106,6 +157,7 @@ def softcapped_linear_cross_entropy(
     ignore_index: int = -100,
     shift_labels: bool = True,
     chunk_size: int = 512,
+    use_hip: bool | None = None,
 ) -> torch.Tensor:
     """Compute next-token cross-entropy with logit softcapping in O(chunk_size * V) memory."""
     if shift_labels:
@@ -121,8 +173,9 @@ def softcapped_linear_cross_entropy(
 
     x_active = x[active_mask]
     t_active = t[active_mask]
+    eff_use_hip = (_get_softcap_ce_ops() is not None) if use_hip is None else bool(use_hip)
     loss = SoftcappedLinearCrossEntropyFunction.apply(
-        x_active, lm_head_weight, t_active, float(softcap), int(chunk_size)
+        x_active, lm_head_weight, t_active, float(softcap), int(chunk_size), eff_use_hip
     )
     return loss
 

@@ -10,7 +10,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from .config import Inkling2LoopConfig
+from .config import Inkling2LoopConfig, Inkling2VisionConfig
+from .vision import (
+    Inkling2VisionEmbeddings,
+    Inkling2VisionEncoderLayer,
+    Inkling2VisionModel,
+)
 
 
 # Global dispatcher table populated at runtime when `enable_hip_kernels()` succeeds.
@@ -1033,11 +1038,15 @@ class Inkling2LoopTextModel(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.LongTensor,
+        input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        inputs_embeds = self.embed_tokens(input_ids)
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
         batch_size, seq_len, hidden_size = inputs_embeds.shape
         device = inputs_embeds.device
 
@@ -1151,6 +1160,89 @@ class Inkling2LoopTextModel(nn.Module):
         return self.norm(hidden_states).to(inputs_embeds.dtype)
 
 
+def _init_inkling2_module_weights(
+    module: nn.Module,
+    text_std: float,
+    vision_std: float | None = None,
+    layer_scale_init: float = 0.1,
+) -> None:
+    if isinstance(module, Inkling2VisionEmbeddings):
+        v_std = text_std if vision_std is None else vision_std
+        nn.init.normal_(module.class_embedding, mean=0.0, std=v_std)
+        nn.init.normal_(module.cls_position_embedding, mean=0.0, std=v_std)
+    elif isinstance(module, Inkling2VisionEncoderLayer):
+        nn.init.constant_(module.lambda_1, layer_scale_init)
+        nn.init.constant_(module.lambda_2, layer_scale_init)
+    elif isinstance(module, nn.LayerNorm):
+        nn.init.ones_(module.weight)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+    elif isinstance(module, nn.Linear):
+        nn.init.normal_(module.weight, mean=0.0, std=text_std)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+    elif isinstance(module, nn.Embedding):
+        nn.init.normal_(module.weight, mean=0.0, std=text_std)
+    elif isinstance(module, nn.Conv1d):
+        nn.init.normal_(module.weight, mean=0.0, std=text_std)
+    elif isinstance(module, RMSNorm):
+        nn.init.ones_(module.weight)
+    elif isinstance(module, RelativePositionBias):
+        nn.init.normal_(module.proj, mean=0.0, std=text_std)
+    elif isinstance(module, MoEExperts):
+        nn.init.normal_(module.gate_up_proj, mean=0.0, std=text_std)
+        nn.init.normal_(module.down_proj, mean=0.0, std=text_std)
+    elif isinstance(module, TopKRouter):
+        nn.init.normal_(module.weight, mean=0.0, std=text_std)
+        nn.init.zeros_(module.e_score_correction_bias)
+    elif isinstance(module, (ScaledL2Clip, LogScaledL2Clip)):
+        nn.init.ones_(module.scale)
+    elif isinstance(module, DynamicShortConvolution):
+        nn.init.zeros_(module.static_weight)
+    elif isinstance(module, (BlockAttentionResidual, MessageAttentionResidual)):
+        nn.init.zeros_(module.query)
+
+
+def _compute_softcapped_ce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous()
+    return F.cross_entropy(
+        shift_logits.view(-1, shift_logits.shape[-1]),
+        shift_labels.view(-1),
+        ignore_index=-100,
+    )
+
+
+def _update_layers_router_biases(layers: nn.ModuleList, gamma: float) -> None:
+    with torch.no_grad():
+        for layer in layers:
+            counts = layer.mlp.last_expert_counts
+            if counts is None:
+                continue
+            avg = counts.float().mean()
+            delta = torch.sign(avg - counts.float()) * gamma
+            layer.mlp.gate.e_score_correction_bias.add_(delta)
+
+
+def _collect_layers_routing_stats(layers: nn.ModuleList) -> dict[str, float]:
+    loads = []
+    active_fracs = []
+    for layer in layers:
+        counts = layer.mlp.last_expert_counts
+        if counts is None or counts.sum() == 0:
+            continue
+        c = counts.float()
+        mean_c = c.mean().clamp(min=1e-9)
+        loads.append((c.max() / mean_c).item())
+        active_fracs.append((c > 0).float().mean().item())
+    if not loads:
+        return {"max_load_ratio": 0.0, "active_expert_frac": 0.0}
+    return {
+        "max_load_ratio": sum(loads) / len(loads),
+        "active_expert_frac": sum(active_fracs) / len(active_fracs),
+    }
+
+
 class Inkling2LoopForCausalLM(nn.Module):
     """Causal language model combining `Inkling2LoopTextModel` with softcapped LM head logits."""
 
@@ -1163,81 +1255,202 @@ class Inkling2LoopForCausalLM(nn.Module):
         self.apply(self._init_weights)
 
     def _init_weights(self, module: nn.Module) -> None:
-        std = self.config.initializer_range
-        if isinstance(module, nn.Linear):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-        elif isinstance(module, nn.Conv1d):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-        elif isinstance(module, RMSNorm):
-            nn.init.ones_(module.weight)
-        elif isinstance(module, RelativePositionBias):
-            nn.init.normal_(module.proj, mean=0.0, std=std)
-        elif isinstance(module, MoEExperts):
-            nn.init.normal_(module.gate_up_proj, mean=0.0, std=std)
-            nn.init.normal_(module.down_proj, mean=0.0, std=std)
-        elif isinstance(module, TopKRouter):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-            nn.init.zeros_(module.e_score_correction_bias)
-        elif isinstance(module, (ScaledL2Clip, LogScaledL2Clip)):
-            nn.init.ones_(module.scale)
-        elif isinstance(module, DynamicShortConvolution):
-            nn.init.zeros_(module.static_weight)
-        elif isinstance(module, (BlockAttentionResidual, MessageAttentionResidual)):
-            nn.init.zeros_(module.query)
+        _init_inkling2_module_weights(module, text_std=self.config.initializer_range)
 
     def forward(
         self,
-        input_ids: torch.LongTensor,
+        input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         labels: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor | None]:
-        hidden_states = self.model(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+        hidden_states = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+        )
         logits = self.logit_softcap(self.lm_head(hidden_states).float())
-        loss = None
-        if labels is not None:
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-            loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.shape[-1]),
-                shift_labels.view(-1),
-                ignore_index=-100,
-            )
+        loss = _compute_softcapped_ce_loss(logits, labels) if labels is not None else None
         return {"logits": logits, "loss": loss, "last_hidden_state": hidden_states}
 
-    @torch.no_grad()
     def update_router_biases(self, gamma: float = 1e-3) -> None:
         """Apply auxiliary loss free MoE expert bias corrections from the latest routing counts."""
-        for layer in self.model.layers:
-            counts = layer.mlp.last_expert_counts
-            if counts is None:
-                continue
-            avg = counts.float().mean()
-            delta = torch.sign(avg - counts.float()) * gamma
-            layer.mlp.gate.e_score_correction_bias.add_(delta)
+        _update_layers_router_biases(self.model.layers, gamma)
 
     def collect_routing_stats(self) -> dict[str, float]:
         """Compute average max load ratio and active expert fraction across layers."""
-        loads = []
-        active_fracs = []
-        for layer in self.model.layers:
-            counts = layer.mlp.last_expert_counts
-            if counts is None or counts.sum() == 0:
-                continue
-            c = counts.float()
-            mean_c = c.mean().clamp(min=1e-9)
-            loads.append((c.max() / mean_c).item())
-            active_fracs.append((c > 0).float().mean().item())
-        if not loads:
-            return {"max_load_ratio": 0.0, "active_expert_frac": 0.0}
+        return _collect_layers_routing_stats(self.model.layers)
+
+
+class Inkling2LoopModel(nn.Module):
+    """Multimodal base model combining `Inkling2VisionModel` and `Inkling2LoopTextModel`."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.config = config
+        vision_config = config.vision_config
+        if vision_config is None:
+            vision_config = Inkling2VisionConfig.for_text_config(config.hidden_size)
+        self.vision_config = vision_config
+        self.vision_tower = Inkling2VisionModel(
+            vision_config, layer_checkpointing=config.layer_checkpointing
+        )
+        self.language_model = Inkling2LoopTextModel(config)
+
+    def get_input_embeddings(self) -> NormedEmbedding:
+        return self.language_model.embed_tokens
+
+    def get_image_features(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        return self.vision_tower(pixel_values=pixel_values, image_grid_thw=image_grid_thw)
+
+    def _build_image_placeholder_mask(
+        self,
+        input_ids: torch.LongTensor | None,
+        inputs_embeds: torch.Tensor,
+        image_embeds: torch.Tensor,
+    ) -> torch.Tensor:
+        token_id = self.config.image_token_id
+        if input_ids is None:
+            tok_emb = self.get_input_embeddings()(
+                torch.tensor(token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            token_mask = (inputs_embeds == tok_emb).all(dim=-1)
+        else:
+            token_mask = input_ids == token_id
+
+        n_tokens = int(token_mask.sum().item())
+        if n_tokens != image_embeds.shape[0]:
+            raise ValueError(
+                f"Multimodal image token count mismatch: prompt has {n_tokens} placeholders "
+                f"(id={token_id}), but vision encoder produced {image_embeds.shape[0]} features"
+            )
+        return token_mask.unsqueeze(-1).expand_as(inputs_embeds)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+        if inputs_embeds is None:
+            inputs_embeds = self.language_model.embed_tokens(input_ids)
+
+        image_outputs = None
+        if pixel_values is not None:
+            if image_grid_thw is None:
+                raise ValueError("image_grid_thw is required whenever pixel_values is provided")
+            image_outputs = self.get_image_features(pixel_values=pixel_values, image_grid_thw=image_grid_thw)
+            image_embeds = image_outputs["pooler_output"].to(
+                device=inputs_embeds.device, dtype=inputs_embeds.dtype
+            )
+            image_mask = self._build_image_placeholder_mask(input_ids, inputs_embeds, image_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+
+        last_hidden = self.language_model(
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+        )
         return {
-            "max_load_ratio": sum(loads) / len(loads),
-            "active_expert_frac": sum(active_fracs) / len(active_fracs),
+            "last_hidden_state": last_hidden,
+            "image_outputs": image_outputs,
         }
+
+
+class Inkling2LoopForConditionalGeneration(nn.Module):
+    """Full multimodal Inkling-2 looped MoE model with vision tower, projector, and LM head."""
+
+    def __init__(self, config: Inkling2LoopConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.model = Inkling2LoopModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
+        self.logit_softcap = Softcap(config.final_logit_softcapping)
+        self.apply(self._init_weights)
+        self.configure_trainable_components(
+            freeze_vision_tower=config.freeze_vision_tower,
+            freeze_projector=config.freeze_projector,
+            freeze_decoder=config.freeze_decoder,
+        )
+
+    def _init_weights(self, module: nn.Module) -> None:
+        vision_cfg = self.model.vision_config
+        _init_inkling2_module_weights(
+            module,
+            text_std=self.config.initializer_range,
+            vision_std=vision_cfg.initializer_range,
+            layer_scale_init=vision_cfg.layer_scale_init_value,
+        )
+
+    def configure_trainable_components(
+        self,
+        *,
+        freeze_vision_tower: bool | None = None,
+        freeze_projector: bool | None = None,
+        freeze_decoder: bool | None = None,
+    ) -> None:
+        """Selectively freeze or unfreeze ViT backbone, 2x2 merger projector, and decoder+head."""
+        fv = self.config.freeze_vision_tower if freeze_vision_tower is None else freeze_vision_tower
+        fp = self.config.freeze_projector if freeze_projector is None else freeze_projector
+        fd = self.config.freeze_decoder if freeze_decoder is None else freeze_decoder
+        self.config.freeze_vision_tower = fv
+        self.config.freeze_projector = fp
+        self.config.freeze_decoder = fd
+
+        for name, param in self.model.vision_tower.named_parameters():
+            if name.startswith("merger."):
+                param.requires_grad_(not fp)
+            else:
+                param.requires_grad_(not fv)
+        for param in self.model.language_model.parameters():
+            param.requires_grad_(not fd)
+        for param in self.lm_head.parameters():
+            param.requires_grad_(not fd)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+        )
+        hidden_states = outputs["last_hidden_state"]
+        logits = self.logit_softcap(self.lm_head(hidden_states).float())
+        loss = _compute_softcapped_ce_loss(logits, labels) if labels is not None else None
+        return {
+            "logits": logits,
+            "loss": loss,
+            "last_hidden_state": hidden_states,
+            "image_outputs": outputs["image_outputs"],
+        }
+
+    def update_router_biases(self, gamma: float = 1e-3) -> None:
+        _update_layers_router_biases(self.model.language_model.layers, gamma)
+
+    def collect_routing_stats(self) -> dict[str, float]:
+        return _collect_layers_routing_stats(self.model.language_model.layers)
 
     def num_parameters(self, effective_looped: bool = False) -> int:
         """Count physical parameters or expand loop weights by `loop_num_passes`."""

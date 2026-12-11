@@ -24,6 +24,17 @@ DEFAULT_LORA_TARGETS: tuple[str, ...] = (
     "mlp_message_gate.down_proj",
 )
 
+VISION_LORA_TARGETS: tuple[str, ...] = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
+    "merger.linear_1",
+    "merger.linear_2",
+)
+
+MULTIMODAL_LORA_TARGETS: tuple[str, ...] = DEFAULT_LORA_TARGETS + VISION_LORA_TARGETS
+
 
 class LoRALinear(nn.Module):
     """Wrap a frozen linear layer with trainable rank `r` factors `(alpha / r) * B @ A`."""
@@ -105,6 +116,7 @@ def apply_lora(
     dropout: float = 0.0,
     target_suffixes: tuple[str, ...] = DEFAULT_LORA_TARGETS,
     freeze_base: bool = True,
+    unfreeze_prefixes: tuple[str, ...] = (),
 ) -> LoRASummary:
     """Attach `LoRALinear` modules onto matching projections and freeze base weights."""
     if freeze_base:
@@ -124,6 +136,11 @@ def apply_lora(
     for parent, attr, wrapped in replacements:
         setattr(parent, attr, wrapped)
         adapted += 1
+
+    if unfreeze_prefixes:
+        for name, param in model.named_parameters():
+            if any(name.startswith(prefix) or prefix in name for prefix in unfreeze_prefixes):
+                param.requires_grad_(True)
 
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)

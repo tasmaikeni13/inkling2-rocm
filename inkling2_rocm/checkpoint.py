@@ -12,7 +12,12 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .config import Inkling2LoopConfig
-from .model import Inkling2LoopForCausalLM, MoEExperts, get_hip_ops
+from .model import (
+    Inkling2LoopForCausalLM,
+    Inkling2LoopForConditionalGeneration,
+    MoEExperts,
+    get_hip_ops,
+)
 
 
 # Exact lookup table for OCP E2M1 4 bit floating point nibble codes 0..15.
@@ -254,21 +259,19 @@ def enable_qat(model: Inkling2LoopForCausalLM, qat_mode: str = "mixed") -> Inkli
     return model
 
 
-def resolve_checkpoint_dir(repo_or_path: str | Path) -> Path:
+def resolve_checkpoint_dir(repo_or_path: str | Path, include_mtp: bool = False) -> Path:
     """Resolve a local directory or download weights from Hugging Face Hub."""
     p = Path(repo_or_path)
     if p.exists():
         return p
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(str(repo_or_path), ignore_patterns=["mtp.safetensors", "*.yaml"]))
+    ignore = ["*.yaml"] if include_mtp else ["mtp.safetensors", "*.yaml"]
+    return Path(snapshot_download(str(repo_or_path), ignore_patterns=ignore))
 
 
-def _map_non_expert_key(hf_key: str) -> str | None:
-    """Translate an official checkpoint key under `model.llm.` to `Inkling2LoopForCausalLM`.
-
-    Vision backbone parameters and auxiliary drafter keys return `None` and are ignored.
-    """
+def _map_non_expert_key(hf_key: str, text_prefix: str = "model") -> str | None:
+    """Translate an official checkpoint key under `model.llm.` into decoder target space."""
     if not hf_key.startswith("model.llm."):
         return None
 
@@ -276,22 +279,22 @@ def _map_non_expert_key(hf_key: str) -> str | None:
     if k == "unembed.weight":
         return "lm_head.weight"
     if k == "embed.weight":
-        return "model.embed_tokens.weight"
+        return f"{text_prefix}.embed_tokens.weight"
     if k == "embed_norm.weight":
-        return "model.embed_tokens.embed_norm.weight"
+        return f"{text_prefix}.embed_tokens.embed_norm.weight"
     if k == "norm.weight":
-        return "model.norm.weight"
+        return f"{text_prefix}.norm.weight"
     if k == "attn_res.output_query":
-        return "model.final_input.query"
+        return f"{text_prefix}.final_input.query"
 
     # Official `attn_queries.{i}` weights feed layer i + 1 because layer 0 has no prior AttnRes state.
     m = re.match(r"^attn_res\.attn_queries\.(\d+)$", k)
     if m:
-        return f"model.layers.{int(m.group(1)) + 1}.attention_input.query"
+        return f"{text_prefix}.layers.{int(m.group(1)) + 1}.attention_input.query"
 
     m = re.match(r"^attn_res\.mlp_queries\.(\d+)$", k)
     if m:
-        return f"model.layers.{m.group(1)}.mlp_input.query"
+        return f"{text_prefix}.layers.{m.group(1)}.mlp_input.query"
 
     if not k.startswith("layers."):
         return None
@@ -327,31 +330,47 @@ def _map_non_expert_key(hf_key: str) -> str | None:
     k = k.replace("mlp_norm", "post_attention_layernorm")
     k = k.replace("attn_norm", "input_layernorm")
     k = re.sub(r"(q|k|v)_input_norm", r"\1_input_layernorm", k)
-    return "model." + k
+    return f"{text_prefix}.{k}"
 
 
-def load_inkling2_checkpoint(
-    repo_or_path: str | Path = "thinkingmachines/Inkling-2-Mini",
-    device: str | torch.device = "cuda:0",
-    dtype: torch.dtype = torch.bfloat16,
-    match_hf_dequant: bool = False,
-    **config_overrides: Any,
-) -> Inkling2LoopForCausalLM:
-    """Load `thinkingmachines/Inkling-2-Mini` directly into `Inkling2LoopForCausalLM`.
+def _map_vision_key(hf_key: str, vision_prefix: str = "model.vision_tower") -> str | None:
+    """Translate an official checkpoint key under `model.visual.` into `Inkling2VisionModel`."""
+    if not hf_key.startswith("model.visual."):
+        return None
+    k = hf_key[len("model.visual.") :]
+    if k == "proj_in.weight" or k == "proj_in.bias":
+        return f"{vision_prefix}.merger.linear_1.{k.split('.')[-1]}"
+    if k == "proj_out.weight" or k == "proj_out.bias":
+        return f"{vision_prefix}.merger.linear_2.{k.split('.')[-1]}"
+    if k == "backbone.embeddings.position_embedding":
+        return f"{vision_prefix}.embeddings.position_embedding.weight"
+    if k.startswith("backbone.embeddings."):
+        return f"{vision_prefix}.embeddings.{k[len('backbone.embeddings.'):]}"
+    if k.startswith("backbone.ln_pre."):
+        return f"{vision_prefix}.pre_layernorm.{k[len('backbone.ln_pre.'):]}"
+    if k.startswith("backbone.layers."):
+        rest = k[len("backbone.layers.") :]
+        rest = rest.replace(".ln_1.", ".layernorm_before.")
+        rest = rest.replace(".ln_2.", ".layernorm_after.")
+        rest = re.sub(r"\.ls_1\.gamma$", ".lambda_1", rest)
+        rest = re.sub(r"\.ls_2\.gamma$", ".lambda_2", rest)
+        rest = rest.replace(".mlp.c_fc.", ".mlp.fc1.")
+        rest = rest.replace(".mlp.c_proj.", ".mlp.fc2.")
+        return f"{vision_prefix}.layers.{rest}"
+    return None
 
-    Allocates the model on the meta device first to avoid CPU bloat, materializes target
-    precision buffers on `device`, dequantizes NVFP4 (layers 0 to 19) and MXFP8
-    (layers 20 to 23) experts, slices `lm_head.weight` to `unpadded_vocab_size`, and
-    combines loop message queries into `[num_passes - 1, 4, hidden_size]`.
-    """
-    ckpt_dir = resolve_checkpoint_dir(repo_or_path)
-    config = Inkling2LoopConfig.from_hf_config(ckpt_dir / "config.json", **config_overrides)
 
-    with torch.device("meta"):
-        model = Inkling2LoopForCausalLM(config)
-    model = model.to_empty(device=device)
-    cast_model_mixed_precision(model, dtype=dtype)
-
+def _load_inkling2_weights(
+    model: nn.Module,
+    ckpt_dir: Path,
+    config: Inkling2LoopConfig,
+    device: str | torch.device,
+    dtype: torch.dtype,
+    match_hf_dequant: bool,
+    *,
+    text_prefix: str,
+    vision_prefix: str | None,
+) -> None:
     param_and_buf: dict[str, torch.Tensor] = {}
     for name, p in model.named_parameters():
         param_and_buf[name] = p
@@ -369,17 +388,17 @@ def load_inkling2_checkpoint(
         with safe_open(str(sf_path), framework="pt", device="cpu") as f:
             keys = set(f.keys())
 
-            # Step 1: Assemble cross pass message queries into [passes - 1, 4, hidden_size] ordering:
-            # Q query first, then K and V queries, then MLP query last.
+            # Step 1: Assemble cross pass message queries into [passes - 1, 4, hidden_size] ordering.
             q_key = "model.llm.middle_cycle_cross_pass_queries"
             kv_key = "model.llm.middle_cycle_cross_pass_kv_queries"
-            if q_key in keys and kv_key in keys:
+            if q_key in keys and kv_key in keys and f"{text_prefix}.message_input.query" in param_and_buf:
                 queries = f.get_tensor(q_key).unflatten(0, (-1, 2))
                 kv_queries = f.get_tensor(kv_key).unflatten(0, (-1, 2))
                 merged = torch.cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1)
-                tgt = param_and_buf["model.message_input.query"]
+                tgt_key = f"{text_prefix}.message_input.query"
+                tgt = param_and_buf[tgt_key]
                 tgt.data.copy_(merged.to(device=dequant_device, dtype=tgt.dtype))
-                loaded_targets.add("model.message_input.query")
+                loaded_targets.add(tgt_key)
 
             # Step 2: Unpack NVFP4, MXFP8, or dense BF16 expert projections and deinterleave w13 rows.
             for layer_idx in range(config.num_hidden_layers):
@@ -409,7 +428,7 @@ def load_inkling2_checkpoint(
                     else:
                         w13_dq = w13_raw.to(dtype)
                     w13_dq = _deinterleave_dim1(w13_dq)
-                    tgt_name = f"model.layers.{layer_idx}.mlp.experts.gate_up_proj"
+                    tgt_name = f"{text_prefix}.layers.{layer_idx}.mlp.experts.gate_up_proj"
                     param_and_buf[tgt_name].data.copy_(w13_dq)
                     loaded_targets.add(tgt_name)
 
@@ -435,15 +454,17 @@ def load_inkling2_checkpoint(
                         )
                     else:
                         w2_dq = w2_raw.to(dtype)
-                    tgt_name = f"model.layers.{layer_idx}.mlp.experts.down_proj"
+                    tgt_name = f"{text_prefix}.layers.{layer_idx}.mlp.experts.down_proj"
                     param_and_buf[tgt_name].data.copy_(w2_dq)
                     loaded_targets.add(tgt_name)
 
-            # Step 3: Load remaining embeddings, layer norms, projections, gates, and LM head.
+            # Step 3: Load remaining text + optional vision tensors.
             for hf_key in keys:
                 if ".mlp.experts." in hf_key or "middle_cycle_cross_pass" in hf_key:
                     continue
-                tgt_name = _map_non_expert_key(hf_key)
+                tgt_name = _map_non_expert_key(hf_key, text_prefix=text_prefix)
+                if tgt_name is None and vision_prefix is not None:
+                    tgt_name = _map_vision_key(hf_key, vision_prefix=vision_prefix)
                 if tgt_name is None or tgt_name not in param_and_buf:
                     continue
                 tensor = f.get_tensor(hf_key)
@@ -456,4 +477,60 @@ def load_inkling2_checkpoint(
     missing = set(param_and_buf.keys()) - loaded_targets
     if missing:
         raise RuntimeError(f"Missing {len(missing)} parameters when loading checkpoint: {sorted(missing)[:10]}")
+
+
+def load_inkling2_checkpoint(
+    repo_or_path: str | Path = "thinkingmachines/Inkling-2-Mini",
+    device: str | torch.device = "cuda:0",
+    dtype: torch.dtype = torch.bfloat16,
+    match_hf_dequant: bool = False,
+    **config_overrides: Any,
+) -> Inkling2LoopForCausalLM:
+    """Load `thinkingmachines/Inkling-2-Mini` directly into `Inkling2LoopForCausalLM`."""
+    ckpt_dir = resolve_checkpoint_dir(repo_or_path)
+    config = Inkling2LoopConfig.from_hf_config(ckpt_dir / "config.json", **config_overrides)
+
+    with torch.device("meta"):
+        model = Inkling2LoopForCausalLM(config)
+    model = model.to_empty(device=device)
+    cast_model_mixed_precision(model, dtype=dtype)
+    _load_inkling2_weights(
+        model,
+        ckpt_dir,
+        config,
+        device=device,
+        dtype=dtype,
+        match_hf_dequant=match_hf_dequant,
+        text_prefix="model",
+        vision_prefix=None,
+    )
+    return model
+
+
+def load_inkling2_multimodal_checkpoint(
+    repo_or_path: str | Path = "thinkingmachines/Inkling-2-Mini",
+    device: str | torch.device = "cuda:0",
+    dtype: torch.dtype = torch.bfloat16,
+    match_hf_dequant: bool = False,
+    **config_overrides: Any,
+) -> Inkling2LoopForConditionalGeneration:
+    """Load vision encoder, 2x2 merger projector, and decoder into `Inkling2LoopForConditionalGeneration`."""
+    ckpt_dir = resolve_checkpoint_dir(repo_or_path)
+    config = Inkling2LoopConfig.from_hf_config(ckpt_dir / "config.json", **config_overrides)
+
+    with torch.device("meta"):
+        model = Inkling2LoopForConditionalGeneration(config)
+    model = model.to_empty(device=device)
+    cast_model_mixed_precision(model, dtype=dtype)
+    _load_inkling2_weights(
+        model,
+        ckpt_dir,
+        config,
+        device=device,
+        dtype=dtype,
+        match_hf_dequant=match_hf_dequant,
+        text_prefix="model.language_model",
+        vision_prefix="model.vision_tower",
+    )
+    model.configure_trainable_components()
     return model

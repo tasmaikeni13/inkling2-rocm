@@ -10,6 +10,130 @@ from typing import Any
 
 
 @dataclass
+class Inkling2VisionConfig:
+    """Configuration for the dynamic-resolution ViT encoder and 2x2 spatial merger."""
+
+    hidden_size: int = 1024
+    intermediate_size: int | None = None
+    num_hidden_layers: int = 23
+    num_attention_heads: int = 16
+    num_channels: int = 3
+    patch_size: int = 20
+    spatial_merge_size: int = 2
+    posemb_grid_size: int = 32
+    projection_hidden_dim: int = 4096
+    projector_bias: bool = False
+    text_hidden_size: int = 2304
+    layer_norm_eps: float = 1e-5
+    layer_scale_init_value: float = 0.1
+    mlp_ratio: float = 4.0
+    hidden_act: str = "gelu"
+    rope_theta: float = 10000.0
+    rope_type: str = "axial"
+    initializer_range: float = 0.02
+    attention_dropout: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.intermediate_size is None:
+            self.intermediate_size = int(self.hidden_size * self.mlp_ratio)
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError(
+                f"vision hidden_size ({self.hidden_size}) must be divisible by "
+                f"num_attention_heads ({self.num_attention_heads})"
+            )
+        head_dim = self.hidden_size // self.num_attention_heads
+        if head_dim % 4 != 0:
+            raise ValueError(f"vision head_dim ({head_dim}) must be divisible by 4 for 2D axial RoPE")
+        if self.patch_size <= 0 or self.spatial_merge_size <= 0 or self.posemb_grid_size <= 0:
+            raise ValueError("patch_size, spatial_merge_size, and posemb_grid_size must be positive")
+        if self.rope_type != "axial":
+            raise ValueError(f"Unsupported vision rope_type '{self.rope_type}'; expected 'axial'")
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_attention_heads
+
+    @property
+    def merged_hidden_size(self) -> int:
+        return (self.spatial_merge_size**2) * self.hidden_size
+
+    @property
+    def grid_unit_pixels(self) -> int:
+        return self.patch_size * self.spatial_merge_size
+
+    @classmethod
+    def from_hf_dict(cls, raw: dict[str, Any], text_hidden_size: int | None = None) -> "Inkling2VisionConfig":
+        rope_params = raw.get("rope_parameters") or {}
+        hidden_size = int(raw.get("hidden_size", 1024))
+        mlp_ratio = float(raw.get("mlp_ratio", 4.0))
+        intermediate = raw.get("intermediate_size")
+        return cls(
+            hidden_size=hidden_size,
+            intermediate_size=int(intermediate) if intermediate is not None else int(hidden_size * mlp_ratio),
+            num_hidden_layers=int(raw.get("num_hidden_layers", 23)),
+            num_attention_heads=int(raw.get("num_attention_heads", 16)),
+            num_channels=int(raw.get("num_channels", 3)),
+            patch_size=int(raw.get("patch_size", raw.get("native_patch_size", 20))),
+            spatial_merge_size=int(raw.get("spatial_merge_size", raw.get("adapter_merge_size", 2))),
+            posemb_grid_size=int(raw.get("posemb_grid_size", 32)),
+            projection_hidden_dim=int(raw.get("projection_hidden_dim", 4096)),
+            projector_bias=bool(raw.get("projector_bias", False)),
+            text_hidden_size=int(
+                text_hidden_size if text_hidden_size is not None else raw.get("text_hidden_size", 2304)
+            ),
+            layer_norm_eps=float(raw.get("layer_norm_eps", 1e-5)),
+            layer_scale_init_value=float(raw.get("layer_scale_init_value", 0.1)),
+            mlp_ratio=mlp_ratio,
+            hidden_act=str(raw.get("hidden_act", "gelu")),
+            rope_theta=float(raw.get("rope_theta", rope_params.get("rope_theta", 10000.0))),
+            rope_type=str(raw.get("rope_type", rope_params.get("rope_type", "axial"))),
+            initializer_range=float(raw.get("initializer_range", 0.02)),
+            attention_dropout=float(raw.get("attention_dropout", 0.0)),
+        )
+
+    @classmethod
+    def for_text_config(cls, text_hidden_size: int, scale: str = "auto") -> "Inkling2VisionConfig":
+        """Build a full or scaled-down vision encoder matching `text_hidden_size`."""
+        if scale == "full" or (scale == "auto" and text_hidden_size >= 2304):
+            return cls(text_hidden_size=text_hidden_size)
+        if text_hidden_size <= 512:
+            return cls(
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=3,
+                num_attention_heads=4,
+                patch_size=10,
+                spatial_merge_size=2,
+                posemb_grid_size=8,
+                projection_hidden_dim=256,
+                text_hidden_size=text_hidden_size,
+            )
+        if text_hidden_size <= 768:
+            return cls(
+                hidden_size=256,
+                intermediate_size=512,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                patch_size=14,
+                spatial_merge_size=2,
+                posemb_grid_size=16,
+                projection_hidden_dim=512,
+                text_hidden_size=text_hidden_size,
+            )
+        return cls(
+            hidden_size=512,
+            intermediate_size=1536,
+            num_hidden_layers=8,
+            num_attention_heads=8,
+            patch_size=20,
+            spatial_merge_size=2,
+            posemb_grid_size=16,
+            projection_hidden_dim=1024,
+            text_hidden_size=text_hidden_size,
+        )
+
+
+@dataclass
 class Inkling2LoopConfig:
     """Architecture and training configuration for the Inkling-2-Mini text decoder.
 
@@ -83,6 +207,15 @@ class Inkling2LoopConfig:
     pad_token_id: int | None = None
     initializer_range: float = 0.02
 
+    # Multimodal vision tokens, optional ViT configuration, and selective freezing
+    image_token_id: int = 200054
+    image_marker_id: int = 200005
+    vision_config: Inkling2VisionConfig | dict[str, Any] | None = None
+    freeze_vision_tower: bool = False
+    freeze_projector: bool = False
+    freeze_decoder: bool = False
+    is_varloop: bool = False
+
     # Runtime execution controls for MI300X training and QAT emulation
     use_hip_kernels: bool = True
     loop_checkpointing: bool = False
@@ -93,6 +226,10 @@ class Inkling2LoopConfig:
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.vision_config, dict):
+            self.vision_config = Inkling2VisionConfig.from_hf_dict(
+                self.vision_config, text_hidden_size=self.hidden_size
+            )
         # Derive layer attention types (sliding local vs global full) when omitted,
         # aligning global layers with Attention Residual block boundaries by default.
         if self.layer_types is None:
@@ -138,6 +275,11 @@ class Inkling2LoopConfig:
             )
         if self.loop_layer_index_end <= self.loop_layer_index_start:
             raise ValueError("loop_layer_index_end must be > loop_layer_index_start")
+        if self.vision_config is not None and self.vision_config.text_hidden_size != self.hidden_size:
+            raise ValueError(
+                f"vision_config.text_hidden_size ({self.vision_config.text_hidden_size}) "
+                f"must equal text hidden_size ({self.hidden_size})"
+            )
         if self.loop_num_passes > 1:
             # Looped passes exchange messages across Attention Residual block boundaries,
             # so both loop bounds must land cleanly on multiples of block size.
@@ -218,16 +360,23 @@ class Inkling2LoopConfig:
             "loop_layer_index_end": loop_cfg.get("core_end", tc.get("loop_layer_index_end", 18)),
             "loop_num_passes": loop_cfg.get("num_passes", tc.get("loop_num_passes", 3)),
             "loop_gate_rank": loop_cfg.get("gate_rank", tc.get("loop_gate_rank", 64)),
+            "is_varloop": bool(loop_cfg.get("is_varloop", tc.get("is_varloop", False))),
             "final_logit_softcapping": tc.get("final_logit_softcapping", 30.0),
             "max_position_embeddings": tc.get("model_max_length", tc.get("max_position_embeddings", 1048576)),
             "eos_token_id": raw.get("eos_token_id", tc.get("eos_token_id", 200006)),
             "pad_token_id": tc.get("pad_token_id"),
+            "image_token_id": int(raw.get("image_token_id", 200054)),
+            "image_marker_id": int(raw.get("image_marker_id", 200005)),
         }
+        if "vision_config" in raw and raw["vision_config"] is not None:
+            kwargs["vision_config"] = Inkling2VisionConfig.from_hf_dict(
+                raw["vision_config"], text_hidden_size=int(kwargs["hidden_size"])
+            )
         kwargs.update(overrides)
         return cls(**kwargs)
 
 
-def get_preset_config(name: str, **overrides: Any) -> Inkling2LoopConfig:
+def get_preset_config(name: str, multimodal: bool = False, **overrides: Any) -> Inkling2LoopConfig:
     """Return a named configuration preset with optional field overrides."""
     presets: dict[str, dict[str, Any]] = {
         "inkling2_mini": {},
@@ -255,6 +404,8 @@ def get_preset_config(name: str, **overrides: Any) -> Inkling2LoopConfig:
             "loop_num_passes": 3,
             "loop_gate_rank": 32,
             "max_position_embeddings": 4096,
+            "image_token_id": 50254,
+            "image_marker_id": 50253,
         },
         "proxy_small": {
             "vocab_size": 201024,
@@ -311,4 +462,7 @@ def get_preset_config(name: str, **overrides: Any) -> Inkling2LoopConfig:
         raise ValueError(f"Unknown preset '{name}'. Available: {sorted(presets)}")
     cfg = dict(presets[name])
     cfg.update(overrides)
+    if multimodal and cfg.get("vision_config") is None:
+        hidden_size = int(cfg.get("hidden_size", 2304))
+        cfg["vision_config"] = Inkling2VisionConfig.for_text_config(hidden_size)
     return Inkling2LoopConfig(**cfg)
